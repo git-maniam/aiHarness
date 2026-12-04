@@ -1,6 +1,6 @@
-use aih_config::AihConfig;
+use aih_config::{AihConfig, ModelConfig, ProviderKind};
 use aih_core::{AgentEvent, AgentLoop};
-use aih_llm::{LlmProvider, OpenAiCompatibleProvider};
+use aih_llm::{LlmProvider, build_provider, discover_models};
 use aih_server::{AppState, serve};
 use aih_session::SessionStore;
 use aih_tools::{ToolContext, ToolRegistry};
@@ -15,6 +15,18 @@ use tokio_util::sync::CancellationToken;
 struct Cli {
     #[arg(long, global = true)]
     workspace: Option<PathBuf>,
+
+    #[arg(long, global = true)]
+    profile: Option<String>,
+
+    #[arg(long = "patch", global = true)]
+    patches: Vec<PathBuf>,
+
+    #[arg(long, global = true)]
+    provider: Option<String>,
+
+    #[arg(long, global = true)]
+    model: Option<String>,
 
     #[arg(long, global = true)]
     dump_config: bool,
@@ -37,6 +49,8 @@ enum Commands {
         #[arg(long)]
         port: Option<u16>,
     },
+    /// List available models from the configured provider (e.g. Ollama or LM Studio).
+    Models,
     /// Manage durable aiHarness sessions.
     Sessions {
         #[command(subcommand)]
@@ -53,16 +67,7 @@ enum SessionAction {
 }
 
 fn build_llm(cfg: &AihConfig) -> Result<Arc<dyn LlmProvider>, String> {
-    let api_key = cfg.resolve_api_key().ok_or_else(|| {
-        format!(
-            "Missing API key: set environment variable {}",
-            cfg.model.api_key_env
-        )
-    })?;
-    Ok(Arc::new(OpenAiCompatibleProvider::new(
-        &cfg.model.base_url,
-        api_key,
-    )))
+    build_provider(&cfg.model, cfg.resolve_api_key()).map_err(|e| e.to_string())
 }
 
 #[tokio::main]
@@ -75,7 +80,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
-    let cfg = AihConfig::load(cli.workspace)?;
+    let mut cfg = AihConfig::load_with_overlays(
+        cli.workspace,
+        cli.profile.as_deref(),
+        &cli.patches,
+    )?;
+
+    if let Some(provider) = cli.provider {
+        let kind = ProviderKind::from_name(&provider);
+        if cfg.model.provider != kind {
+            cfg.model = ModelConfig::preset(kind);
+        }
+    }
+    if let Some(model) = cli.model {
+        cfg.model.model = model;
+    }
 
     if cli.dump_config {
         println!("{}", serde_json::to_string_pretty(&cfg)?);
@@ -143,6 +162,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let h = host.unwrap_or(cfg.server.host);
             let p = port.unwrap_or(cfg.server.port);
             serve(state, &h, p).await?;
+        }
+        Some(Commands::Models) => {
+            let api_key = cfg.resolve_api_key();
+            let models = discover_models(&cfg.model, api_key.as_deref()).await?;
+            for m in models {
+                println!("{m}");
+            }
         }
         Some(Commands::Sessions { action }) => match action {
             SessionAction::List => {

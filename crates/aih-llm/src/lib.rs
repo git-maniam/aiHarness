@@ -1,3 +1,4 @@
+use aih_config::{ModelConfig, ProviderKind};
 use aih_session::{MessageRole, ProjectedMessage, ToolCallRecord};
 use async_trait::async_trait;
 use eventsource_stream::Eventsource;
@@ -5,7 +6,7 @@ use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -34,7 +35,7 @@ pub struct LlmRequest {
     pub tools: Vec<ToolSchema>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamChunk {
     TextDelta(String),
     ToolCallDelta {
@@ -51,6 +52,94 @@ pub type LlmStream = Pin<Box<dyn Stream<Item = Result<StreamChunk, LlmError>> + 
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     async fn stream(&self, request: LlmRequest) -> Result<LlmStream, LlmError>;
+}
+
+/// Builds the concrete `LlmProvider` from `ModelConfig` and an optional resolved API key.
+/// Local providers (`Ollama`, `Lmstudio`) work without an API key.
+pub fn build_provider(
+    config: &ModelConfig,
+    api_key: Option<String>,
+) -> Result<Arc<dyn LlmProvider>, LlmError> {
+    if config.provider.requires_api_key() && api_key.is_none() {
+        return Err(LlmError::MissingApiKey(
+            config
+                .api_key_env
+                .clone()
+                .unwrap_or_else(|| "AIH_API_KEY".to_string()),
+        ));
+    }
+
+    match config.provider {
+        ProviderKind::OpenaiCompatible | ProviderKind::Lmstudio => Ok(Arc::new(
+            OpenAiCompatibleProvider::new(&config.base_url, api_key),
+        )),
+        ProviderKind::Ollama => Ok(Arc::new(OllamaProvider::new(&config.base_url))),
+        ProviderKind::Anthropic => Ok(Arc::new(AnthropicProvider::new(
+            &config.base_url,
+            api_key.unwrap_or_default(),
+        ))),
+        ProviderKind::Gemini => Ok(Arc::new(GeminiProvider::new(
+            &config.base_url,
+            api_key.unwrap_or_default(),
+        ))),
+    }
+}
+
+/// Discovers available models from local or remote endpoints (`Ollama /api/tags`, `OpenAI/LM Studio /models`).
+pub async fn discover_models(
+    config: &ModelConfig,
+    api_key: Option<&str>,
+) -> Result<Vec<String>, LlmError> {
+    let client = reqwest::Client::new();
+    let base = config.base_url.trim_end_matches('/');
+
+    match config.provider {
+        ProviderKind::Ollama => {
+            #[derive(Deserialize)]
+            struct OllamaTags {
+                models: Vec<OllamaTag>,
+            }
+            #[derive(Deserialize)]
+            struct OllamaTag {
+                name: String,
+            }
+            let resp = client.get(format!("{base}/api/tags")).send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(LlmError::Api {
+                    status: status.as_u16(),
+                    body: resp.text().await.unwrap_or_default(),
+                });
+            }
+            let tags: OllamaTags = resp.json().await?;
+            Ok(tags.models.into_iter().map(|m| m.name).collect())
+        }
+        ProviderKind::Lmstudio | ProviderKind::OpenaiCompatible => {
+            #[derive(Deserialize)]
+            struct ModelsList {
+                data: Vec<ModelEntry>,
+            }
+            #[derive(Deserialize)]
+            struct ModelEntry {
+                id: String,
+            }
+            let mut req = client.get(format!("{base}/models"));
+            if let Some(key) = api_key {
+                req = req.bearer_auth(key);
+            }
+            let resp = req.send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(LlmError::Api {
+                    status: status.as_u16(),
+                    body: resp.text().await.unwrap_or_default(),
+                });
+            }
+            let list: ModelsList = resp.json().await?;
+            Ok(list.data.into_iter().map(|m| m.id).collect())
+        }
+        ProviderKind::Anthropic | ProviderKind::Gemini => Ok(vec![config.model.clone()]),
+    }
 }
 
 /// Collects a `LlmStream` into a complete text response and `Vec<ToolCallRecord>`,
@@ -96,8 +185,13 @@ where
 
     let tool_calls = calls
         .into_values()
-        .map(|(id, name, arguments_json)| ToolCallRecord {
-            id,
+        .enumerate()
+        .map(|(idx, (id, name, arguments_json))| ToolCallRecord {
+            id: if id.is_empty() {
+                format!("call_{idx}")
+            } else {
+                id
+            },
             name,
             arguments_json,
         })
@@ -106,19 +200,22 @@ where
     Ok((text, tool_calls))
 }
 
-/// OpenAI-compatible Chat Completions SSE streaming provider.
+// ============================================================================
+// OpenAI-compatible (DeepSeek, OpenAI, OpenRouter, LM Studio, vLLM)
+// ============================================================================
+
 pub struct OpenAiCompatibleProvider {
     client: reqwest::Client,
     base_url: String,
-    api_key: String,
+    api_key: Option<String>,
 }
 
 impl OpenAiCompatibleProvider {
-    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+    pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Self {
         Self {
             client: reqwest::Client::new(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            api_key: api_key.into(),
+            api_key,
         }
     }
 }
@@ -161,7 +258,7 @@ struct SseFunctionDelta {
     arguments: Option<String>,
 }
 
-fn to_api_message(msg: &ProjectedMessage) -> serde_json::Value {
+fn to_openai_message(msg: &ProjectedMessage) -> serde_json::Value {
     match msg.role {
         MessageRole::System => serde_json::json!({
             "role": "system",
@@ -228,18 +325,16 @@ impl LlmProvider for OpenAiCompatibleProvider {
 
         let payload = ChatCompletionPayload {
             model: request.model,
-            messages: request.messages.iter().map(to_api_message).collect(),
+            messages: request.messages.iter().map(to_openai_message).collect(),
             tools,
             stream: true,
         };
 
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .json(&payload)
-            .send()
-            .await?;
+        let mut req = self.client.post(&url).json(&payload);
+        if let Some(key) = &self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -296,7 +391,470 @@ impl LlmProvider for OpenAiCompatibleProvider {
     }
 }
 
-/// Deterministic mock provider for offline tests.
+// ============================================================================
+// Ollama Native (/api/chat NDJSON streaming)
+// ============================================================================
+
+pub struct OllamaProvider {
+    client: reqwest::Client,
+    base_url: String,
+}
+
+impl OllamaProvider {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OllamaChatLine {
+    message: Option<OllamaMessage>,
+    #[serde(default)]
+    done: bool,
+}
+
+#[derive(Deserialize)]
+struct OllamaMessage {
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    tool_calls: Vec<OllamaToolCall>,
+}
+
+#[derive(Deserialize)]
+struct OllamaToolCall {
+    function: OllamaToolFunction,
+}
+
+#[derive(Deserialize)]
+struct OllamaToolFunction {
+    name: String,
+    arguments: serde_json::Value,
+}
+
+pub fn parse_ollama_ndjson_line(line: &str) -> Result<Vec<StreamChunk>, LlmError> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed: OllamaChatLine =
+        serde_json::from_str(trimmed).map_err(|e| LlmError::Stream(e.to_string()))?;
+    let mut out = Vec::new();
+    if let Some(msg) = parsed.message {
+        if !msg.content.is_empty() {
+            out.push(StreamChunk::TextDelta(msg.content));
+        }
+        for (idx, tc) in msg.tool_calls.into_iter().enumerate() {
+            out.push(StreamChunk::ToolCallDelta {
+                index: idx,
+                id: Some(format!("ollama_call_{idx}")),
+                name: Some(tc.function.name),
+                arguments_delta: tc.function.arguments.to_string(),
+            });
+        }
+    }
+    if parsed.done {
+        out.push(StreamChunk::Done);
+    }
+    Ok(out)
+}
+
+#[async_trait]
+impl LlmProvider for OllamaProvider {
+    async fn stream(&self, request: LlmRequest) -> Result<LlmStream, LlmError> {
+        let url = format!("{}/api/chat", self.base_url);
+        let tools: Vec<_> = request
+            .tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    }
+                })
+            })
+            .collect();
+
+        let messages: Vec<_> = request
+            .messages
+            .iter()
+            .map(|m| {
+                let role = match m.role {
+                    MessageRole::System => "system",
+                    MessageRole::User => "user",
+                    MessageRole::Assistant => "assistant",
+                    MessageRole::Tool => "tool",
+                };
+                serde_json::json!({
+                    "role": role,
+                    "content": m.content,
+                })
+            })
+            .collect();
+
+        let payload = serde_json::json!({
+            "model": request.model,
+            "messages": messages,
+            "tools": tools,
+            "stream": true,
+        });
+
+        let resp = self.client.post(&url).json(&payload).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(LlmError::Api {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        let buf = Mutex::new(String::new());
+        let mapped = resp.bytes_stream().flat_map(move |chunk_res| {
+            let items: Vec<Result<StreamChunk, LlmError>> = match chunk_res {
+                Err(e) => vec![Err(LlmError::Http(e))],
+                Ok(bytes) => {
+                    let mut guard = buf.lock().expect("ollama buffer lock");
+                    guard.push_str(&String::from_utf8_lossy(&bytes));
+                    let mut out = Vec::new();
+                    while let Some(pos) = guard.find('\n') {
+                        let line = guard[..pos].to_string();
+                        guard.drain(..=pos);
+                        match parse_ollama_ndjson_line(&line) {
+                            Ok(chunks) => out.extend(chunks.into_iter().map(Ok)),
+                            Err(e) => out.push(Err(e)),
+                        }
+                    }
+                    out
+                }
+            };
+            futures::stream::iter(items)
+        });
+
+        Ok(Box::pin(mapped))
+    }
+}
+
+// ============================================================================
+// Anthropic Messages API (/v1/messages SSE)
+// ============================================================================
+
+pub struct AnthropicProvider {
+    client: reqwest::Client,
+    base_url: String,
+    api_key: String,
+}
+
+impl AnthropicProvider {
+    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            api_key: api_key.into(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AnthropicEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    index: Option<usize>,
+    content_block: Option<AnthropicContentBlock>,
+    delta: Option<AnthropicDelta>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicContentBlock {
+    #[serde(rename = "type")]
+    kind: String,
+    id: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicDelta {
+    #[serde(rename = "type")]
+    kind: String,
+    text: Option<String>,
+    partial_json: Option<String>,
+}
+
+#[async_trait]
+impl LlmProvider for AnthropicProvider {
+    async fn stream(&self, request: LlmRequest) -> Result<LlmStream, LlmError> {
+        let url = format!("{}/v1/messages", self.base_url);
+        let mut system_parts = Vec::new();
+        let mut messages = Vec::new();
+
+        for msg in &request.messages {
+            match msg.role {
+                MessageRole::System => system_parts.push(msg.content.clone()),
+                MessageRole::User => messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": msg.content,
+                })),
+                MessageRole::Assistant => messages.push(serde_json::json!({
+                    "role": "assistant",
+                    "content": msg.content,
+                })),
+                MessageRole::Tool => messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": msg.tool_call_id,
+                        "content": msg.content,
+                    }]
+                })),
+            }
+        }
+
+        let tools: Vec<_> = request
+            .tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.parameters,
+                })
+            })
+            .collect();
+
+        let mut payload = serde_json::json!({
+            "model": request.model,
+            "max_tokens": 4096,
+            "messages": messages,
+            "stream": true,
+        });
+        if !system_parts.is_empty() {
+            payload["system"] = serde_json::Value::String(system_parts.join("\n\n"));
+        }
+        if !tools.is_empty() {
+            payload["tools"] = serde_json::Value::Array(tools);
+        }
+
+        let resp = self
+            .client
+            .post(&url)
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&payload)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(LlmError::Api {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        let mapped = resp.bytes_stream().eventsource().flat_map(|ev_res| {
+            let items: Vec<Result<StreamChunk, LlmError>> = match ev_res {
+                Err(e) => vec![Err(LlmError::Stream(e.to_string()))],
+                Ok(ev) => match serde_json::from_str::<AnthropicEvent>(&ev.data) {
+                    Err(_) => Vec::new(),
+                    Ok(parsed) => match parsed.kind.as_str() {
+                        "content_block_start" => {
+                            if let (Some(idx), Some(block)) = (parsed.index, parsed.content_block)
+                                && block.kind == "tool_use"
+                            {
+                                vec![Ok(StreamChunk::ToolCallDelta {
+                                    index: idx,
+                                    id: block.id,
+                                    name: block.name,
+                                    arguments_delta: String::new(),
+                                })]
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                        "content_block_delta" => {
+                            if let Some(delta) = parsed.delta {
+                                match delta.kind.as_str() {
+                                    "text_delta" => delta
+                                        .text
+                                        .map(|t| vec![Ok(StreamChunk::TextDelta(t))])
+                                        .unwrap_or_default(),
+                                    "input_json_delta" => vec![Ok(StreamChunk::ToolCallDelta {
+                                        index: parsed.index.unwrap_or(0),
+                                        id: None,
+                                        name: None,
+                                        arguments_delta: delta.partial_json.unwrap_or_default(),
+                                    })],
+                                    _ => Vec::new(),
+                                }
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                        "message_stop" => vec![Ok(StreamChunk::Done)],
+                        _ => Vec::new(),
+                    },
+                },
+            };
+            futures::stream::iter(items)
+        });
+
+        Ok(Box::pin(mapped))
+    }
+}
+
+// ============================================================================
+// Google Gemini API (streamGenerateContent?alt=sse)
+// ============================================================================
+
+pub struct GeminiProvider {
+    client: reqwest::Client,
+    base_url: String,
+    api_key: String,
+}
+
+impl GeminiProvider {
+    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            api_key: api_key.into(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct GeminiChunk {
+    #[serde(default)]
+    candidates: Vec<GeminiCandidate>,
+}
+
+#[derive(Deserialize)]
+struct GeminiCandidate {
+    content: Option<GeminiContent>,
+    #[serde(rename = "finishReason")]
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GeminiContent {
+    #[serde(default)]
+    parts: Vec<GeminiPart>,
+}
+
+#[derive(Deserialize)]
+struct GeminiPart {
+    text: Option<String>,
+    #[serde(rename = "functionCall")]
+    function_call: Option<GeminiFunctionCall>,
+}
+
+#[derive(Deserialize)]
+struct GeminiFunctionCall {
+    name: String,
+    args: serde_json::Value,
+}
+
+#[async_trait]
+impl LlmProvider for GeminiProvider {
+    async fn stream(&self, request: LlmRequest) -> Result<LlmStream, LlmError> {
+        let url = format!(
+            "{}/v1beta/models/{}:streamGenerateContent?alt=sse&key={}",
+            self.base_url, request.model, self.api_key
+        );
+
+        let contents: Vec<_> = request
+            .messages
+            .iter()
+            .filter(|m| m.role != MessageRole::System)
+            .map(|m| {
+                let role = match m.role {
+                    MessageRole::Assistant => "model",
+                    _ => "user",
+                };
+                serde_json::json!({
+                    "role": role,
+                    "parts": [{ "text": m.content }]
+                })
+            })
+            .collect();
+
+        let mut payload = serde_json::json!({ "contents": contents });
+        if !request.tools.is_empty() {
+            let decls: Vec<_> = request
+                .tools
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    })
+                })
+                .collect();
+            payload["tools"] = serde_json::json!([{ "functionDeclarations": decls }]);
+        }
+
+        let resp = self.client.post(&url).json(&payload).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(LlmError::Api {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        let mapped = resp.bytes_stream().eventsource().flat_map(|ev_res| {
+            let items: Vec<Result<StreamChunk, LlmError>> = match ev_res {
+                Err(e) => vec![Err(LlmError::Stream(e.to_string()))],
+                Ok(ev) => match serde_json::from_str::<GeminiChunk>(&ev.data) {
+                    Err(e) => vec![Err(LlmError::Stream(e.to_string()))],
+                    Ok(parsed) => {
+                        let mut out = Vec::new();
+                        for cand in parsed.candidates {
+                            if let Some(content) = cand.content {
+                                for (idx, part) in content.parts.into_iter().enumerate() {
+                                    if let Some(text) = part.text
+                                        && !text.is_empty()
+                                    {
+                                        out.push(Ok(StreamChunk::TextDelta(text)));
+                                    }
+                                    if let Some(fc) = part.function_call {
+                                        out.push(Ok(StreamChunk::ToolCallDelta {
+                                            index: idx,
+                                            id: Some(format!("gemini_call_{idx}")),
+                                            name: Some(fc.name),
+                                            arguments_delta: fc.args.to_string(),
+                                        }));
+                                    }
+                                }
+                            }
+                            if cand.finish_reason.is_some() {
+                                out.push(Ok(StreamChunk::Done));
+                            }
+                        }
+                        out
+                    }
+                },
+            };
+            futures::stream::iter(items)
+        });
+
+        Ok(Box::pin(mapped))
+    }
+}
+
+// ============================================================================
+// Mock & Replay Providers for Deterministic Testing
+// ============================================================================
+
 pub struct MockLlmProvider {
     responses: Mutex<Vec<Vec<StreamChunk>>>,
 }
@@ -318,6 +876,33 @@ impl LlmProvider for MockLlmProvider {
         } else {
             guard.remove(0)
         };
+        Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
+    }
+}
+
+/// Deterministic record/replay provider backed by JSON-serialized chunk sequences.
+pub struct ReplayLlmProvider {
+    turns: Mutex<Vec<Vec<StreamChunk>>>,
+}
+
+impl ReplayLlmProvider {
+    pub fn from_json(raw: &str) -> Result<Self, LlmError> {
+        let turns: Vec<Vec<StreamChunk>> =
+            serde_json::from_str(raw).map_err(|e| LlmError::Stream(e.to_string()))?;
+        Ok(Self {
+            turns: Mutex::new(turns),
+        })
+    }
+}
+
+#[async_trait]
+impl LlmProvider for ReplayLlmProvider {
+    async fn stream(&self, _request: LlmRequest) -> Result<LlmStream, LlmError> {
+        let mut guard = self.turns.lock().expect("replay lock");
+        if guard.is_empty() {
+            return Err(LlmError::Stream("replay script exhausted".into()));
+        }
+        let chunks = guard.remove(0);
         Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
     }
 }
@@ -366,5 +951,29 @@ mod tests {
         assert_eq!(calls[0].id, "call_1");
         assert_eq!(calls[0].name, "read_file");
         assert_eq!(calls[0].arguments_json, "{\"path\":\"README.md\"}");
+    }
+
+    #[test]
+    fn ollama_ndjson_parser_handles_text_tool_calls_and_done() {
+        let text_line = r#"{"message":{"role":"assistant","content":"hi "},"done":false}"#;
+        let chunks = parse_ollama_ndjson_line(text_line).expect("parse text");
+        assert_eq!(chunks, vec![StreamChunk::TextDelta("hi ".into())]);
+
+        let tool_line = r#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"list_dir","arguments":{"path":"."}}}]},"done":true}"#;
+        let chunks = parse_ollama_ndjson_line(tool_line).expect("parse tool");
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[1], StreamChunk::Done);
+    }
+
+    #[test]
+    fn build_provider_allows_local_ollama_and_lmstudio_without_api_key() {
+        let ollama = ModelConfig::preset(ProviderKind::Ollama);
+        assert!(build_provider(&ollama, None).is_ok());
+
+        let lmstudio = ModelConfig::preset(ProviderKind::Lmstudio);
+        assert!(build_provider(&lmstudio, None).is_ok());
+
+        let deepseek = ModelConfig::preset(ProviderKind::OpenaiCompatible);
+        assert!(build_provider(&deepseek, None).is_err());
     }
 }
