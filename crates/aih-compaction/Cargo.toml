@@ -1,0 +1,13 @@
+[package]
+name = "aih-compaction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aih-llm = { workspace = true }
+aih-session = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

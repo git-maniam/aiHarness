@@ -23,6 +23,8 @@ version = "0.1.0"
 dependencies = [
  "aih-config",
  "aih-core",
+ "aih-guard",
+ "aih-interaction",
  "aih-llm",
  "aih-server",
  "aih-session",
@@ -35,6 +37,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aih-compaction"
+version = "0.1.0"
+dependencies = [
+ "aih-llm",
+ "aih-session",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "aih-config"
 version = "0.1.0"
 dependencies = [
@@ -44,17 +56,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "aih-context"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "aih-core"
 version = "0.1.0"
 dependencies = [
+ "aih-compaction",
+ "aih-context",
  "aih-llm",
  "aih-session",
  "aih-tools",
+ "async-trait",
  "serde",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "uuid",
+]
+
+[[package]]
+name = "aih-guard"
+version = "0.1.0"
+dependencies = [
+ "aih-tools",
+ "async-trait",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "aih-interaction"
+version = "0.1.0"
+dependencies = [
+ "aih-tools",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -106,11 +150,13 @@ name = "aih-session"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "fs2",
  "rusqlite",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -554,6 +600,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e"
 dependencies = [
  "find-msvc-tools",
+ "jobserver",
+ "libc",
  "shlex",
 ]
 
@@ -1822,6 +1870,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
+dependencies = [
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "futf"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2835,6 +2893,16 @@ checksum = "38c0b942f458fe50cdac086d2f946512305e5631e720728f2a61aabcd47a6264"
 dependencies = [
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "jobserver"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+dependencies = [
+ "getrandom 0.4.3",
+ "libc",
 ]
 
 [[package]]
@@ -6396,6 +6464,34 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zstd"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
+]
 
 [[package]]
 name = "zvariant"

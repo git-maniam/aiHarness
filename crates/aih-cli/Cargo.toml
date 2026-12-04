@@ -11,6 +11,8 @@ path = "src/main.rs"
 [dependencies]
 aih-config = { workspace = true }
 aih-core = { workspace = true }
+aih-guard = { workspace = true }
+aih-interaction = { workspace = true }
 aih-llm = { workspace = true }
 aih-server = { workspace = true }
 aih-session = { workspace = true }

@@ -1,7 +1,8 @@
 use chrono::{DateTime, Utc};
+use fs2::FileExt;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -54,6 +55,11 @@ pub enum SessionEventKind {
         title: Option<String>,
         workspace: String,
     },
+    RequestHeader {
+        provider: String,
+        model: String,
+        reason: String,
+    },
     TurnStart {
         turn_id: String,
     },
@@ -87,6 +93,36 @@ pub enum SessionEventKind {
         output: String,
         is_error: bool,
     },
+    CompactionSummary {
+        summary: String,
+        compacted_events: usize,
+    },
+    ApprovalDecision {
+        tool_name: String,
+        approved: bool,
+        reason: Option<String>,
+    },
+    GoalUpdate {
+        goal_id: String,
+        status: String,
+        description: String,
+    },
+    TodoUpdate {
+        items_json: String,
+    },
+    PlanState {
+        active: bool,
+        plan_path: Option<String>,
+    },
+    Deliverable {
+        path: String,
+        summary: String,
+    },
+    AttachmentRef {
+        digest: String,
+        mime_type: String,
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -117,12 +153,16 @@ pub struct ProjectedMessage {
 }
 
 /// Deterministic projection of model-visible history from committed `SessionEvent`s.
+/// When a `CompactionSummary` event is encountered, prior non-system messages are replaced
+/// by a compact summary message.
 pub fn derive_messages(events: &[SessionEvent]) -> Vec<ProjectedMessage> {
-    let mut messages = Vec::new();
+    let mut system_messages = Vec::new();
+    let mut conversation = Vec::new();
+
     for event in events {
         match &event.kind {
             SessionEventKind::SystemMessage { content } => {
-                messages.push(ProjectedMessage {
+                system_messages.push(ProjectedMessage {
                     role: MessageRole::System,
                     content: content.clone(),
                     tool_calls: Vec::new(),
@@ -130,8 +170,18 @@ pub fn derive_messages(events: &[SessionEvent]) -> Vec<ProjectedMessage> {
                     tool_name: None,
                 });
             }
+            SessionEventKind::CompactionSummary { summary, .. } => {
+                conversation.clear();
+                conversation.push(ProjectedMessage {
+                    role: MessageRole::User,
+                    content: format!("[Compacted conversation summary]\n{summary}"),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    tool_name: None,
+                });
+            }
             SessionEventKind::UserMessage { content } => {
-                messages.push(ProjectedMessage {
+                conversation.push(ProjectedMessage {
                     role: MessageRole::User,
                     content: content.clone(),
                     tool_calls: Vec::new(),
@@ -143,7 +193,7 @@ pub fn derive_messages(events: &[SessionEvent]) -> Vec<ProjectedMessage> {
                 content,
                 tool_calls,
             } => {
-                messages.push(ProjectedMessage {
+                conversation.push(ProjectedMessage {
                     role: MessageRole::Assistant,
                     content: content.clone(),
                     tool_calls: tool_calls.clone(),
@@ -157,7 +207,7 @@ pub fn derive_messages(events: &[SessionEvent]) -> Vec<ProjectedMessage> {
                 output,
                 ..
             } => {
-                messages.push(ProjectedMessage {
+                conversation.push(ProjectedMessage {
                     role: MessageRole::Tool,
                     content: output.clone(),
                     tool_calls: Vec::new(),
@@ -165,15 +215,12 @@ pub fn derive_messages(events: &[SessionEvent]) -> Vec<ProjectedMessage> {
                     tool_name: Some(tool_name.clone()),
                 });
             }
-            SessionEventKind::SessionCreated { .. }
-            | SessionEventKind::TurnStart { .. }
-            | SessionEventKind::TurnEnd { .. }
-            | SessionEventKind::StepStart { .. }
-            | SessionEventKind::StepEnd { .. }
-            | SessionEventKind::AssistantAttempt { .. } => {}
+            _ => {}
         }
     }
-    messages
+
+    system_messages.extend(conversation);
+    system_messages
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -185,7 +232,8 @@ pub struct SessionSummary {
     pub event_count: u64,
 }
 
-/// Append-only JSONL session log backed by an optional SQLite FTS5 index.
+/// Append-only JSONL session log with POSIX `flock` write locking, `zstd` archive support,
+/// and SQLite FTS5 indexing.
 pub struct SessionStore {
     root_dir: PathBuf,
     index_db_path: PathBuf,
@@ -225,7 +273,34 @@ impl SessionStore {
             .join(format!("session.v{SESSION_FORMAT_VERSION}.jsonl"))
     }
 
-    pub fn create(&self, workspace: impl Into<String>, title: Option<String>) -> Result<SessionId, SessionError> {
+    pub fn session_zstd_path(&self, id: &SessionId) -> PathBuf {
+        self.root_dir
+            .join(&id.0)
+            .join(format!("session.v{SESSION_FORMAT_VERSION}.jsonl.zst"))
+    }
+
+    fn acquire_session_lock(&self, id: &SessionId) -> Result<File, SessionError> {
+        let lock_path = self.root_dir.join(&id.0).join("session.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|source| SessionError::Io {
+                path: lock_path.clone(),
+                source,
+            })?;
+        file.lock_exclusive()
+            .map_err(|source| SessionError::Io { path: lock_path, source })?;
+        Ok(file)
+    }
+
+    pub fn create(
+        &self,
+        workspace: impl Into<String>,
+        title: Option<String>,
+    ) -> Result<SessionId, SessionError> {
         let id = SessionId::new();
         let dir = self.root_dir.join(&id.0);
         fs::create_dir_all(&dir).map_err(|source| SessionError::Io {
@@ -240,7 +315,9 @@ impl SessionStore {
             .map_err(|source| SessionError::Io { path, source })?;
 
         let workspace_str = workspace.into();
-        let display_title = title.clone().unwrap_or_else(|| "New aiHarness Session".to_string());
+        let display_title = title
+            .clone()
+            .unwrap_or_else(|| "New aiHarness Session".to_string());
 
         let conn = Connection::open(&self.index_db_path)?;
         conn.execute(
@@ -258,16 +335,49 @@ impl SessionStore {
         Ok(id)
     }
 
-    pub fn append(&self, id: &SessionId, kind: SessionEventKind) -> Result<SessionEvent, SessionError> {
+    /// Forks a session from `source_id` up to `up_to_seq` (inclusive), creating a new session log.
+    pub fn fork(
+        &self,
+        source_id: &SessionId,
+        up_to_seq: u64,
+        title: Option<String>,
+    ) -> Result<SessionId, SessionError> {
+        let source_events = self.read_events(source_id)?;
+        let workspace = source_events
+            .iter()
+            .find_map(|ev| match &ev.kind {
+                SessionEventKind::SessionCreated { workspace, .. } => Some(workspace.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| ".".to_string());
+
+        let child_id = self.create(workspace, title)?;
+        for ev in source_events
+            .into_iter()
+            .filter(|e| e.seq <= up_to_seq && !matches!(e.kind, SessionEventKind::SessionCreated { .. }))
+        {
+            self.append(&child_id, ev.kind)?;
+        }
+        Ok(child_id)
+    }
+
+    pub fn append(
+        &self,
+        id: &SessionId,
+        kind: SessionEventKind,
+    ) -> Result<SessionEvent, SessionError> {
         let path = self.session_log_path(id);
-        let existing_count = if path.exists() {
-            let f = fs::File::open(&path).map_err(|source| SessionError::Io {
+        if !path.exists() {
+            return Err(SessionError::NotFound(id.0.clone()));
+        }
+
+        let _lock = self.acquire_session_lock(id)?;
+        let existing_count = {
+            let f = File::open(&path).map_err(|source| SessionError::Io {
                 path: path.clone(),
                 source,
             })?;
             BufReader::new(f).lines().count() as u64
-        } else {
-            return Err(SessionError::NotFound(id.0.clone()));
         };
 
         let event = SessionEvent {
@@ -286,7 +396,12 @@ impl SessionStore {
                 source,
             })?;
         let line = serde_json::to_string(&event)?;
-        writeln!(file, "{line}").map_err(|source| SessionError::Io { path, source })?;
+        writeln!(file, "{line}").map_err(|source| SessionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        file.flush()
+            .map_err(|source| SessionError::Io { path, source })?;
 
         let conn = Connection::open(&self.index_db_path)?;
         conn.execute(
@@ -309,26 +424,59 @@ impl SessionStore {
         Ok(event)
     }
 
-    pub fn read_events(&self, id: &SessionId) -> Result<Vec<SessionEvent>, SessionError> {
-        let path = self.session_log_path(id);
-        if !path.exists() {
+    /// Compresses the plain JSONL log into a `zstd`-compressed `.jsonl.zst` snapshot.
+    pub fn archive_zstd(&self, id: &SessionId) -> Result<PathBuf, SessionError> {
+        let _lock = self.acquire_session_lock(id)?;
+        let src = self.session_log_path(id);
+        if !src.exists() {
             return Err(SessionError::NotFound(id.0.clone()));
         }
-        let file = fs::File::open(&path).map_err(|source| SessionError::Io {
-            path: path.clone(),
+        let dst = self.session_zstd_path(id);
+        let tmp = dst.with_extension("zst.tmp");
+        let raw = fs::read(&src).map_err(|source| SessionError::Io {
+            path: src,
             source,
         })?;
-        let mut events = Vec::new();
-        for line in BufReader::new(file).lines() {
-            let line = line.map_err(|source| SessionError::Io {
+        let compressed = zstd::encode_all(raw.as_slice(), 3).map_err(|source| SessionError::Io {
+            path: tmp.clone(),
+            source,
+        })?;
+        fs::write(&tmp, compressed).map_err(|source| SessionError::Io {
+            path: tmp.clone(),
+            source,
+        })?;
+        fs::rename(&tmp, &dst).map_err(|source| SessionError::Io {
+            path: dst.clone(),
+            source,
+        })?;
+        Ok(dst)
+    }
+
+    pub fn read_events(&self, id: &SessionId) -> Result<Vec<SessionEvent>, SessionError> {
+        let path = self.session_log_path(id);
+        let zst_path = self.session_zstd_path(id);
+
+        if path.exists() {
+            let file = File::open(&path).map_err(|source| SessionError::Io {
                 path: path.clone(),
                 source,
             })?;
-            if !line.trim().is_empty() {
-                events.push(serde_json::from_str::<SessionEvent>(&line)?);
-            }
+            return parse_jsonl_reader(BufReader::new(file), &path);
         }
-        Ok(events)
+
+        if zst_path.exists() {
+            let file = File::open(&zst_path).map_err(|source| SessionError::Io {
+                path: zst_path.clone(),
+                source,
+            })?;
+            let decoder = zstd::Decoder::new(file).map_err(|source| SessionError::Io {
+                path: zst_path.clone(),
+                source,
+            })?;
+            return parse_jsonl_reader(BufReader::new(decoder), &zst_path);
+        }
+
+        Err(SessionError::NotFound(id.0.clone()))
     }
 
     pub fn list(&self) -> Result<Vec<SessionSummary>, SessionError> {
@@ -364,6 +512,20 @@ impl SessionStore {
         }
         Ok(out)
     }
+}
+
+fn parse_jsonl_reader<R: BufRead>(reader: R, path: &Path) -> Result<Vec<SessionEvent>, SessionError> {
+    let mut events = Vec::new();
+    for line in reader.lines() {
+        let line = line.map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if !line.trim().is_empty() {
+            events.push(serde_json::from_str::<SessionEvent>(&line)?);
+        }
+    }
+    Ok(events)
 }
 
 #[cfg(test)]
@@ -410,6 +572,44 @@ mod tests {
         let list = store.list().expect("list");
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].title, "Test Session");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zstd_archive_and_compaction_summary_projection() {
+        let dir = std::env::temp_dir().join(format!("aih-session-zst-{}", Uuid::new_v4()));
+        let store = SessionStore::open(&dir).expect("open store");
+        let id = store.create("/tmp/ws", None).expect("create");
+        store
+            .append(&id, SessionEventKind::SystemMessage { content: "sys".into() })
+            .expect("sys");
+        store
+            .append(&id, SessionEventKind::UserMessage { content: "old".into() })
+            .expect("old");
+        store
+            .append(
+                &id,
+                SessionEventKind::CompactionSummary {
+                    summary: "summarized".into(),
+                    compacted_events: 1,
+                },
+            )
+            .expect("compact");
+        store
+            .append(&id, SessionEventKind::UserMessage { content: "new".into() })
+            .expect("new");
+
+        let zst_path = store.archive_zstd(&id).expect("zstd");
+        assert!(zst_path.exists());
+        fs::remove_file(store.session_log_path(&id)).expect("remove plain");
+
+        let events = store.read_events(&id).expect("read zst");
+        let msgs = derive_messages(&events);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].role, MessageRole::System);
+        assert!(msgs[1].content.contains("summarized"));
+        assert_eq!(msgs[2].content, "new");
 
         let _ = fs::remove_dir_all(&dir);
     }

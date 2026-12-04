@@ -5,9 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aih-compaction = { workspace = true }
+aih-context = { workspace = true }
 aih-llm = { workspace = true }
 aih-session = { workspace = true }
 aih-tools = { workspace = true }
+async-trait = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

@@ -1,7 +1,11 @@
+use aih_compaction::{should_compact, spill_if_oversized, summarize_messages};
+use aih_context::ContextAssembler;
 use aih_llm::{LlmError, LlmProvider, LlmRequest, collect_stream};
 use aih_session::{SessionError, SessionEventKind, SessionId, SessionStore, derive_messages};
 use aih_tools::{ToolContext, ToolRegistry};
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -27,7 +31,18 @@ pub enum AgentEvent {
     TextDelta { session_id: String, delta: String },
     ToolStarted { session_id: String, tool_name: String, arguments_json: String },
     ToolFinished { session_id: String, tool_name: String, output: String, is_error: bool },
+    Compacted { session_id: String, compacted_events: usize },
     TurnEnded { session_id: String, turn_id: String, status: String },
+}
+
+#[async_trait]
+pub trait AgentHook: Send + Sync {
+    async fn pre_step(&self, _session_id: &SessionId, _prompt: &mut String) -> Result<(), AgentError> {
+        Ok(())
+    }
+    async fn turn_stopping(&self, _session_id: &SessionId) -> Result<(), AgentError> {
+        Ok(())
+    }
 }
 
 pub struct AgentLoop {
@@ -37,6 +52,10 @@ pub struct AgentLoop {
     pub events: broadcast::Sender<AgentEvent>,
     pub model: String,
     pub max_steps: usize,
+    pub token_budget: usize,
+    pub max_tool_output_bytes: usize,
+    pub spill_dir: Option<PathBuf>,
+    pub hooks: Vec<Arc<dyn AgentHook>>,
 }
 
 impl AgentLoop {
@@ -55,15 +74,29 @@ impl AgentLoop {
             events,
             model: model.into(),
             max_steps,
+            token_budget: 64_000,
+            max_tool_output_bytes: 32 * 1024,
+            spill_dir: None,
+            hooks: Vec::new(),
         }
+    }
+
+    pub fn with_spill_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.spill_dir = Some(dir.into());
+        self
+    }
+
+    pub fn add_hook(&mut self, hook: Arc<dyn AgentHook>) {
+        self.hooks.push(hook);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
         self.events.subscribe()
     }
 
-    /// Runs a full multi-step turn: logs user input, streams model responses,
-    /// executes requested tools, and loops until the model finishes or cancels.
+    /// Runs a full multi-step turn: ensures system context, logs user input,
+    /// compacts history if needed, streams model responses, executes requested tools
+    /// (spilling oversized outputs), and loops until completion or cancellation.
     pub async fn run_turn(
         &self,
         session_id: &SessionId,
@@ -83,11 +116,29 @@ impl AgentLoop {
             turn_id: turn_id.clone(),
         });
 
+        // Seed system prompt once per session if not already present.
+        let existing = self.store.read_events(session_id)?;
+        let has_system = existing
+            .iter()
+            .any(|e| matches!(e.kind, SessionEventKind::SystemMessage { .. }));
+        let assembler = ContextAssembler::new(&tool_ctx.workspace_root);
+        if !has_system {
+            self.store.append(
+                session_id,
+                SessionEventKind::SystemMessage {
+                    content: assembler.build_system_prompt(),
+                },
+            )?;
+        }
+
+        let mut prompt = assembler.expand_at_references(&user_prompt.into());
+        for hook in &self.hooks {
+            hook.pre_step(session_id, &mut prompt).await?;
+        }
+
         self.store.append(
             session_id,
-            SessionEventKind::UserMessage {
-                content: user_prompt.into(),
-            },
+            SessionEventKind::UserMessage { content: prompt },
         )?;
 
         let mut final_text = String::new();
@@ -112,8 +163,27 @@ impl AgentLoop {
                 },
             )?;
 
-            let events = self.store.read_events(session_id)?;
-            let messages = derive_messages(&events);
+            let mut events = self.store.read_events(session_id)?;
+            let mut messages = derive_messages(&events);
+
+            if should_compact(&messages, self.token_budget)
+                && let Ok(summary) = summarize_messages(self.llm.as_ref(), &self.model, &messages).await
+            {
+                let compacted_count = events.len();
+                self.store.append(
+                    session_id,
+                    SessionEventKind::CompactionSummary {
+                        summary,
+                        compacted_events: compacted_count,
+                    },
+                )?;
+                let _ = self.events.send(AgentEvent::Compacted {
+                    session_id: session_id.0.clone(),
+                    compacted_events: compacted_count,
+                });
+                events = self.store.read_events(session_id)?;
+                messages = derive_messages(&events);
+            }
 
             let stream = match self
                 .llm
@@ -166,6 +236,9 @@ impl AgentLoop {
             }
 
             if tool_calls.is_empty() {
+                for hook in &self.hooks {
+                    hook.turn_stopping(session_id).await?;
+                }
                 self.store.append(session_id, SessionEventKind::StepEnd { step_id })?;
                 self.store.append(
                     session_id,
@@ -194,12 +267,19 @@ impl AgentLoop {
                     .execute(tool_ctx, &call.name, &call.arguments_json)
                     .await;
 
+                let bounded_output = if let Some(dir) = &self.spill_dir {
+                    spill_if_oversized(dir, &call.id, &out.content, self.max_tool_output_bytes)
+                        .unwrap_or(out.content)
+                } else {
+                    out.content
+                };
+
                 self.store.append(
                     session_id,
                     SessionEventKind::ToolResult {
                         tool_call_id: call.id,
                         tool_name: call.name.clone(),
-                        output: out.content.clone(),
+                        output: bounded_output.clone(),
                         is_error: out.is_error,
                     },
                 )?;
@@ -207,7 +287,7 @@ impl AgentLoop {
                 let _ = self.events.send(AgentEvent::ToolFinished {
                     session_id: session_id.0.clone(),
                     tool_name: call.name,
-                    output: out.content,
+                    output: bounded_output,
                     is_error: out.is_error,
                 });
             }
@@ -235,7 +315,9 @@ mod tests {
     async fn loop_executes_tool_call_then_finishes() {
         let dir = std::env::temp_dir().join(format!("aih-core-test-{}", Uuid::new_v4()));
         let store = Arc::new(SessionStore::open(&dir).expect("open store"));
-        let session_id = store.create(dir.to_string_lossy().into_owned(), Some("Core Test".into())).expect("create");
+        let session_id = store
+            .create(dir.to_string_lossy().into_owned(), Some("Core Test".into()))
+            .expect("create");
 
         let mock_llm = Arc::new(MockLlmProvider::new(vec![
             vec![
@@ -262,13 +344,20 @@ mod tests {
         );
 
         let result = agent
-            .run_turn(&session_id, &ToolContext::new(&dir), "Write a note", CancellationToken::new())
+            .run_turn(
+                &session_id,
+                &ToolContext::new(&dir),
+                "Write a note",
+                CancellationToken::new(),
+            )
             .await
             .expect("turn succeeds");
 
         assert_eq!(result, "Created note.txt");
         assert_eq!(
-            tokio::fs::read_to_string(dir.join("note.txt")).await.expect("read"),
+            tokio::fs::read_to_string(dir.join("note.txt"))
+                .await
+                .expect("read"),
             "hi from aih"
         );
 

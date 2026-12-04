@@ -1,5 +1,7 @@
 use aih_config::{AihConfig, ModelConfig, ProviderKind};
 use aih_core::{AgentEvent, AgentLoop};
+use aih_guard::RepeatCallGuard;
+use aih_interaction::{AlwaysAllowHandler, PermissionHook, PermissionMode};
 use aih_llm::{LlmProvider, build_provider, discover_models};
 use aih_server::{AppState, serve};
 use aih_session::SessionStore;
@@ -66,6 +68,16 @@ enum SessionAction {
     Search { query: String },
 }
 
+fn build_tools() -> Arc<ToolRegistry> {
+    let mut tools = ToolRegistry::with_builtins();
+    tools.register_hook(Arc::new(RepeatCallGuard::new(5)));
+    tools.register_hook(Arc::new(PermissionHook::new(
+        PermissionMode::FullAccess,
+        Arc::new(AlwaysAllowHandler),
+    )));
+    Arc::new(tools)
+}
+
 fn build_llm(cfg: &AihConfig) -> Result<Arc<dyn LlmProvider>, String> {
     build_provider(&cfg.model, cfg.resolve_api_key()).map_err(|e| e.to_string())
 }
@@ -106,14 +118,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Some(Commands::Headless { prompt }) => {
             let llm = build_llm(&cfg)?;
-            let tools = Arc::new(ToolRegistry::with_builtins());
+            let tools = build_tools();
             let agent = AgentLoop::new(
                 store.clone(),
                 llm,
                 tools,
                 &cfg.model.model,
                 cfg.model.max_steps_per_turn,
-            );
+            )
+            .with_spill_dir(cfg.home_dir.join("spill"));
 
             let mut rx = agent.subscribe();
             tokio::spawn(async move {
@@ -146,14 +159,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(p) => p,
                 Err(_) => Arc::new(aih_llm::MockLlmProvider::new(vec![])),
             };
-            let tools = Arc::new(ToolRegistry::with_builtins());
-            let agent = Arc::new(AgentLoop::new(
-                store.clone(),
-                llm,
-                tools,
-                &cfg.model.model,
-                cfg.model.max_steps_per_turn,
-            ));
+            let tools = build_tools();
+            let agent = Arc::new(
+                AgentLoop::new(
+                    store.clone(),
+                    llm,
+                    tools,
+                    &cfg.model.model,
+                    cfg.model.max_steps_per_turn,
+                )
+                .with_spill_dir(cfg.home_dir.join("spill")),
+            );
             let state = AppState {
                 config: cfg.clone(),
                 store,
