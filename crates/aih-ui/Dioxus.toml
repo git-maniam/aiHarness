@@ -1,5 +1,9 @@
 [application]
 name = "aiHarness"
+asset_dir = "assets"
+
+[bundle]
+icon = ["assets/app-icon.png"]
 
 [web.app]
 title = "aiHarness (aih)"

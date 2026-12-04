@@ -35,7 +35,12 @@ pub fn App() -> Element {
             aside {
                 style: "width:260px;border-right:1px solid #1f2937;padding:16px;display:flex;flex-direction:column;gap:12px;",
                 div {
-                    style: "font-weight:700;font-size:18px;letter-spacing:-0.02em;color:#f9fafb;",
+                    style: "display:flex;align-items:center;font-weight:700;font-size:18px;letter-spacing:-0.02em;color:#f9fafb;",
+                    img {
+                        src: asset!("/assets/app-icon.png"),
+                        alt: "aiHarness app icon",
+                        style: "width:32px;height:32px;margin-right:8px;border-radius:7px;",
+                    }
                     "aiHarness"
                     span {
                         style: "margin-left:8px;font-size:12px;padding:2px 6px;border-radius:4px;background:#1d4ed8;color:#fff;",

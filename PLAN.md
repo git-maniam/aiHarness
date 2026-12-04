@@ -182,6 +182,7 @@ flowchart TD
    - `aih sdk`: Newline-delimited JSON-RPC over stdio for programmatic clients.
    - `aih acp`: Agent Client Protocol server for IDE/editor integrations.
 3. **`aih-ui` (Dioxus 0.6 — Web WASM + Desktop):**
+   - Use the approved aiHarness identity artwork at `crates/aih-ui/assets/app-icon.png` as the Dioxus bundle icon and in-app brand image; keep web/desktop branding aligned and do not use legacy DeepSeek artwork.
    - Connect `aih-ui` live to `aih-server` (REST + SSE/WS).
    - Components: Session sidebar (list + FTS5 search), streaming Markdown chat & reasoning blocks, collapsible tool-call & diff cards, interactive approval prompts, file explorer & preview pane, embedded terminal view, settings & MCP manager UI.
    - Desktop mode (`aih desktop` / `aih-ui --features desktop`): Native OS WebView window launching/connecting to embedded `aih-server`, system tray, and native file/folder picker (`rfd`).

@@ -2,6 +2,8 @@
 
 aiHarness is a Rust workspace for building a full-stack AI agent harness. The repository is an early scaffold: the core crates and basic CLI/server flows exist, while the broader provider, sandbox, UI, and integration capabilities in [PLAN.md](PLAN.md) are planned work.
 
+![aiHarness app icon](crates/aih-ui/assets/app-icon.png)
+
 The project targets Rust 2024. The current workspace includes configuration, JSONL sessions with SQLite full-text search, an OpenAI-compatible streaming provider, built-in tools, an agent loop, an Axum server, a Dioxus starter UI, and the `aih` CLI. The sandbox crate currently provides a policy model/stub; it does not yet enforce OS confinement. The Dioxus UI is a local starter shell and is not yet connected to the server.
 
 ## Requirements
