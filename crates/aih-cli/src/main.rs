@@ -1,0 +1,165 @@
+use aih_config::AihConfig;
+use aih_core::{AgentEvent, AgentLoop};
+use aih_llm::{LlmProvider, OpenAiCompatibleProvider};
+use aih_server::{AppState, serve};
+use aih_session::SessionStore;
+use aih_tools::{ToolContext, ToolRegistry};
+use clap::{Parser, Subcommand};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Parser)]
+#[command(name = "aih", about = "aiHarness — pure-Rust AI agent harness")]
+struct Cli {
+    #[arg(long, global = true)]
+    workspace: Option<PathBuf>,
+
+    #[arg(long, global = true)]
+    dump_config: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run a single headless agent turn against the workspace.
+    Headless {
+        /// Prompt to send to the agent.
+        prompt: String,
+    },
+    /// Start the aiHarness HTTP/SSE server for Web UI and API clients.
+    Web {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Manage durable aiHarness sessions.
+    Sessions {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionAction {
+    /// List recorded sessions.
+    List,
+    /// Full-text search across session messages.
+    Search { query: String },
+}
+
+fn build_llm(cfg: &AihConfig) -> Result<Arc<dyn LlmProvider>, String> {
+    let api_key = cfg.resolve_api_key().ok_or_else(|| {
+        format!(
+            "Missing API key: set environment variable {}",
+            cfg.model.api_key_env
+        )
+    })?;
+    Ok(Arc::new(OpenAiCompatibleProvider::new(
+        &cfg.model.base_url,
+        api_key,
+    )))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "aih=info".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let cfg = AihConfig::load(cli.workspace)?;
+
+    if cli.dump_config {
+        println!("{}", serde_json::to_string_pretty(&cfg)?);
+        return Ok(());
+    }
+
+    let store = Arc::new(SessionStore::open(cfg.sessions_dir())?);
+
+    match cli.command {
+        Some(Commands::Headless { prompt }) => {
+            let llm = build_llm(&cfg)?;
+            let tools = Arc::new(ToolRegistry::with_builtins());
+            let agent = AgentLoop::new(
+                store.clone(),
+                llm,
+                tools,
+                &cfg.model.model,
+                cfg.model.max_steps_per_turn,
+            );
+
+            let mut rx = agent.subscribe();
+            tokio::spawn(async move {
+                while let Ok(ev) = rx.recv().await {
+                    match ev {
+                        AgentEvent::TextDelta { delta, .. } => {
+                            print!("{delta}");
+                            let _ = std::io::stdout().flush();
+                        }
+                        AgentEvent::ToolStarted { tool_name, .. } => {
+                            eprintln!("\n[tool] {tool_name}...");
+                        }
+                        AgentEvent::TurnEnded { .. } => {
+                            println!();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let session_id = store.create(cfg.workspace_dir.to_string_lossy(), None)?;
+            let tool_ctx = ToolContext::new(&cfg.workspace_dir);
+            agent
+                .run_turn(&session_id, &tool_ctx, prompt, CancellationToken::new())
+                .await?;
+        }
+        Some(Commands::Web { host, port }) => {
+            let llm = match build_llm(&cfg) {
+                Ok(p) => p,
+                Err(_) => Arc::new(aih_llm::MockLlmProvider::new(vec![])),
+            };
+            let tools = Arc::new(ToolRegistry::with_builtins());
+            let agent = Arc::new(AgentLoop::new(
+                store.clone(),
+                llm,
+                tools,
+                &cfg.model.model,
+                cfg.model.max_steps_per_turn,
+            ));
+            let state = AppState {
+                config: cfg.clone(),
+                store,
+                agent,
+            };
+            let h = host.unwrap_or(cfg.server.host);
+            let p = port.unwrap_or(cfg.server.port);
+            serve(state, &h, p).await?;
+        }
+        Some(Commands::Sessions { action }) => match action {
+            SessionAction::List => {
+                for s in store.list()? {
+                    println!("{}  {}  ({})", s.id, s.title, s.updated_at);
+                }
+            }
+            SessionAction::Search { query } => {
+                for id in store.search(&query)? {
+                    println!("{id}");
+                }
+            }
+        },
+        None => {
+            println!("aiHarness (aih) — run `aih --help` for commands.");
+        }
+    }
+
+    Ok(())
+}

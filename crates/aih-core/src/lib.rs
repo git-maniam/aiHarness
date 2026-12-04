@@ -1,0 +1,277 @@
+use aih_llm::{LlmError, LlmProvider, LlmRequest, collect_stream};
+use aih_session::{SessionError, SessionEventKind, SessionId, SessionStore, derive_messages};
+use aih_tools::{ToolContext, ToolRegistry};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use thiserror::Error;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum AgentError {
+    #[error("session error: {0}")]
+    Session(#[from] SessionError),
+    #[error("LLM error: {0}")]
+    Llm(#[from] LlmError),
+    #[error("turn cancelled")]
+    Cancelled,
+    #[error("max steps ({0}) exceeded for turn")]
+    MaxStepsExceeded(usize),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    TurnStarted { session_id: String, turn_id: String },
+    TextDelta { session_id: String, delta: String },
+    ToolStarted { session_id: String, tool_name: String, arguments_json: String },
+    ToolFinished { session_id: String, tool_name: String, output: String, is_error: bool },
+    TurnEnded { session_id: String, turn_id: String, status: String },
+}
+
+pub struct AgentLoop {
+    pub store: Arc<SessionStore>,
+    pub llm: Arc<dyn LlmProvider>,
+    pub tools: Arc<ToolRegistry>,
+    pub events: broadcast::Sender<AgentEvent>,
+    pub model: String,
+    pub max_steps: usize,
+}
+
+impl AgentLoop {
+    pub fn new(
+        store: Arc<SessionStore>,
+        llm: Arc<dyn LlmProvider>,
+        tools: Arc<ToolRegistry>,
+        model: impl Into<String>,
+        max_steps: usize,
+    ) -> Self {
+        let (events, _) = broadcast::channel(256);
+        Self {
+            store,
+            llm,
+            tools,
+            events,
+            model: model.into(),
+            max_steps,
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
+        self.events.subscribe()
+    }
+
+    /// Runs a full multi-step turn: logs user input, streams model responses,
+    /// executes requested tools, and loops until the model finishes or cancels.
+    pub async fn run_turn(
+        &self,
+        session_id: &SessionId,
+        tool_ctx: &ToolContext,
+        user_prompt: impl Into<String>,
+        cancel: CancellationToken,
+    ) -> Result<String, AgentError> {
+        let turn_id = Uuid::new_v4().to_string();
+        self.store.append(
+            session_id,
+            SessionEventKind::TurnStart {
+                turn_id: turn_id.clone(),
+            },
+        )?;
+        let _ = self.events.send(AgentEvent::TurnStarted {
+            session_id: session_id.0.clone(),
+            turn_id: turn_id.clone(),
+        });
+
+        self.store.append(
+            session_id,
+            SessionEventKind::UserMessage {
+                content: user_prompt.into(),
+            },
+        )?;
+
+        let mut final_text = String::new();
+
+        for _step_idx in 0..self.max_steps {
+            if cancel.is_cancelled() {
+                let _ = self.store.append(
+                    session_id,
+                    SessionEventKind::TurnEnd {
+                        turn_id: turn_id.clone(),
+                        status: "cancelled".into(),
+                    },
+                );
+                return Err(AgentError::Cancelled);
+            }
+
+            let step_id = Uuid::new_v4().to_string();
+            self.store.append(
+                session_id,
+                SessionEventKind::StepStart {
+                    step_id: step_id.clone(),
+                },
+            )?;
+
+            let events = self.store.read_events(session_id)?;
+            let messages = derive_messages(&events);
+
+            let stream = match self
+                .llm
+                .stream(LlmRequest {
+                    model: self.model.clone(),
+                    messages,
+                    tools: self.tools.schemas(),
+                })
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = self.store.append(
+                        session_id,
+                        SessionEventKind::AssistantAttempt {
+                            error: e.to_string(),
+                        },
+                    );
+                    let _ = self.store.append(
+                        session_id,
+                        SessionEventKind::TurnEnd {
+                            turn_id,
+                            status: "error".into(),
+                        },
+                    );
+                    return Err(AgentError::Llm(e));
+                }
+            };
+
+            let sid = session_id.0.clone();
+            let tx = self.events.clone();
+            let (text, tool_calls) = collect_stream(stream, move |delta| {
+                let _ = tx.send(AgentEvent::TextDelta {
+                    session_id: sid.clone(),
+                    delta: delta.to_string(),
+                });
+            })
+            .await?;
+
+            self.store.append(
+                session_id,
+                SessionEventKind::AssistantMessage {
+                    content: text.clone(),
+                    tool_calls: tool_calls.clone(),
+                },
+            )?;
+
+            if !text.is_empty() {
+                final_text = text;
+            }
+
+            if tool_calls.is_empty() {
+                self.store.append(session_id, SessionEventKind::StepEnd { step_id })?;
+                self.store.append(
+                    session_id,
+                    SessionEventKind::TurnEnd {
+                        turn_id: turn_id.clone(),
+                        status: "completed".into(),
+                    },
+                )?;
+                let _ = self.events.send(AgentEvent::TurnEnded {
+                    session_id: session_id.0.clone(),
+                    turn_id,
+                    status: "completed".into(),
+                });
+                return Ok(final_text);
+            }
+
+            for call in tool_calls {
+                let _ = self.events.send(AgentEvent::ToolStarted {
+                    session_id: session_id.0.clone(),
+                    tool_name: call.name.clone(),
+                    arguments_json: call.arguments_json.clone(),
+                });
+
+                let out = self
+                    .tools
+                    .execute(tool_ctx, &call.name, &call.arguments_json)
+                    .await;
+
+                self.store.append(
+                    session_id,
+                    SessionEventKind::ToolResult {
+                        tool_call_id: call.id,
+                        tool_name: call.name.clone(),
+                        output: out.content.clone(),
+                        is_error: out.is_error,
+                    },
+                )?;
+
+                let _ = self.events.send(AgentEvent::ToolFinished {
+                    session_id: session_id.0.clone(),
+                    tool_name: call.name,
+                    output: out.content,
+                    is_error: out.is_error,
+                });
+            }
+
+            self.store.append(session_id, SessionEventKind::StepEnd { step_id })?;
+        }
+
+        self.store.append(
+            session_id,
+            SessionEventKind::TurnEnd {
+                turn_id,
+                status: "max_steps_exceeded".into(),
+            },
+        )?;
+        Err(AgentError::MaxStepsExceeded(self.max_steps))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aih_llm::{MockLlmProvider, StreamChunk};
+
+    #[tokio::test]
+    async fn loop_executes_tool_call_then_finishes() {
+        let dir = std::env::temp_dir().join(format!("aih-core-test-{}", Uuid::new_v4()));
+        let store = Arc::new(SessionStore::open(&dir).expect("open store"));
+        let session_id = store.create(dir.to_string_lossy().into_owned(), Some("Core Test".into())).expect("create");
+
+        let mock_llm = Arc::new(MockLlmProvider::new(vec![
+            vec![
+                StreamChunk::ToolCallDelta {
+                    index: 0,
+                    id: Some("tc_1".into()),
+                    name: Some("write_file".into()),
+                    arguments_delta: r#"{"path":"note.txt","content":"hi from aih"}"#.into(),
+                },
+                StreamChunk::Done,
+            ],
+            vec![
+                StreamChunk::TextDelta("Created note.txt".into()),
+                StreamChunk::Done,
+            ],
+        ]));
+
+        let agent = AgentLoop::new(
+            store.clone(),
+            mock_llm,
+            Arc::new(ToolRegistry::with_builtins()),
+            "mock-model",
+            8,
+        );
+
+        let result = agent
+            .run_turn(&session_id, &ToolContext::new(&dir), "Write a note", CancellationToken::new())
+            .await
+            .expect("turn succeeds");
+
+        assert_eq!(result, "Created note.txt");
+        assert_eq!(
+            tokio::fs::read_to_string(dir.join("note.txt")).await.expect("read"),
+            "hi from aih"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

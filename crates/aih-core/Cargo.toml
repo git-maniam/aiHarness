@@ -1,0 +1,15 @@
+[package]
+name = "aih-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aih-llm = { workspace = true }
+aih-session = { workspace = true }
+aih-tools = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+uuid = { workspace = true }

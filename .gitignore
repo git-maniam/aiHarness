@@ -1,0 +1,10 @@
+/target/
+/dist/
+*.db
+*.db-wal
+*.db-shm
+.env
+.DS_Store
+
+# Added by MD Pretty View — Markdown Preview Enhanced pan/zoom assets
+.crossnote/

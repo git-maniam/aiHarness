@@ -1,0 +1,9 @@
+[application]
+name = "aiHarness"
+
+[web.app]
+title = "aiHarness (aih)"
+
+[web.watcher]
+reload_html = true
+watch_path = ["src", "assets"]

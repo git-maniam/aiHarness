@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aih-config",
+    "crates/aih-session",
+    "crates/aih-llm",
+    "crates/aih-tools",
+    "crates/aih-sandbox",
+    "crates/aih-core",
+    "crates/aih-server",
+    "crates/aih-ui",
+    "crates/aih-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+dioxus = "0.6.3"
+eventsource-stream = "0.2"
+futures = "0.3"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.34", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = "0.7"
+toml = "0.8"
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.12", features = ["v4", "serde"] }
+
+# Internal crates
+aih-config = { path = "crates/aih-config" }
+aih-session = { path = "crates/aih-session" }
+aih-llm = { path = "crates/aih-llm" }
+aih-tools = { path = "crates/aih-tools" }
+aih-sandbox = { path = "crates/aih-sandbox" }
+aih-core = { path = "crates/aih-core" }
+aih-server = { path = "crates/aih-server" }

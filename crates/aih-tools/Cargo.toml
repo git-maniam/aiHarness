@@ -1,0 +1,17 @@
+[package]
+name = "aih-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aih-llm = { workspace = true }
+aih-sandbox = { workspace = true }
+async-trait = { workspace = true }
+grep-regex = { workspace = true }
+grep-searcher = { workspace = true }
+ignore = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
