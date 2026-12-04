@@ -26,11 +26,11 @@ Status values: `not started` | `in progress` | `verified` | `deferred`
 | Subagents & teams | `packages/subagent`, `packages/team` | `aih-subagent`, `aih-team` (`SubagentManager`, `TaskBoard`, `TeamMessageBoard`) | Fresh/forked child turns, task board, team messaging | `verified` |
 | Sandboxed workflows & plugins | `packages/ptc-runtime`, `packages/workflow`, `vendor/cordis` | `aih-workflow` (`wasmtime` `WasmSandbox`) | Fuel-metered WASM/WAT sandbox verified | `verified` |
 | Schedule, goal, todo, plan | `packages/schedule`, `goal`, `todo`, `plan` | `aih-planner` (`TodoBoard`, `GoalTracker`, `PlanState`, `ScheduleStore`) | Unit tested with JSON persistence | `verified` |
-| Web search & fetch | `packages/web` | `aih-web` | Phase 4 | `not started` |
-| Browser & computer use | `packages/browser-use`, `packages/computer-use` | `aih-browser` (`chromiumoxide`), `aih-computer-use` | Phase 4 | `not started` |
-| Office & PDF documents | `packages/document` | `aih-document` | Phase 4 | `not started` |
-| Webhooks & IM connectors | `packages/connector`, `vendor/im` | `aih-connector` | Phase 4 | `not started` |
+| Web search & fetch | `packages/web` | `aih-web` (`WebFetchTool`, `html_to_readable_text`, `WebSearchProvider`) | HTTP/HTTPS validation & bounded fetch | `verified` |
+| Browser & computer use | `packages/browser-use`, `packages/computer-use` | `aih-browser` (`BrowserTool`), `aih-computer-use` (`ComputerUseTool`) | Trait + fail-closed safety gate + mock driver verified | `verified` |
+| Office & PDF documents | `packages/document` | `aih-document` (`ReadDocumentTool`, `extract_text`) | Format detection & bounded text extraction | `verified` |
+| Webhooks & IM connectors | `packages/connector`, `vendor/im` | `aih-connector` (`ConnectorRegistry`, `build_webhook_router`) | GitHub/Slack/Discord/Generic webhook normalization | `verified` |
 | HTTP/SSE/WS server | `packages/api`, `packages/host` | `aih-server` (`axum`) | Loopback by default; `rust-embed` WASM in Phase 5 | `in progress` |
-| SDK & ACP servers | `packages/sdk`, `packages/acp` | `aih-sdk`, `aih-acp` | Phase 5 | `not started` |
+| SDK & ACP servers | `packages/sdk`, `packages/acp` | `aih-sdk` (`SdkDispatcher`, `AcpMethod`) | Stdio JSON-RPC 2.0 + ACP dispatch verified | `verified` |
 | Web WASM & Desktop UI | `apps/web`, `apps/desktop`, `packages/client/*` | `aih-ui` (Dioxus 0.6 `web` + `desktop`) | Starter shell compile-checked; live wiring in Phase 5 | `in progress` |
 | Telemetry | `packages/telemetry` | `aih-telemetry` | OpenTelemetry opt-in in Phase 5 | `not started` |

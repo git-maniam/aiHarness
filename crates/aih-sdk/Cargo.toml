@@ -1,0 +1,18 @@
+[package]
+name = "aih-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aih-core = { path = "../aih-core" }
+aih-session = { path = "../aih-session" }
+aih-tools = { path = "../aih-tools" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+aih-llm = { path = "../aih-llm" }
