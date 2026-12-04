@@ -1,16 +1,16 @@
 use aih_llm::ToolSchema;
-use aih_sandbox::{SandboxPolicy, apply_sandbox};
+use aih_sandbox::{SandboxPolicy, build_sandboxed_shell_command};
 use async_trait::async_trait;
 use grep_regex::RegexMatcher;
 use grep_searcher::Searcher;
 use grep_searcher::sinks::UTF8;
 use ignore::WalkBuilder;
 use serde::Deserialize;
+use similar::TextDiff;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::process::Command;
 
 #[derive(Debug, Error)]
 pub enum ToolError {
@@ -112,7 +112,9 @@ impl ToolRegistry {
         let mut reg = Self::new();
         reg.register(Arc::new(ReadFileTool));
         reg.register(Arc::new(WriteFileTool));
+        reg.register(Arc::new(EditFileTool));
         reg.register(Arc::new(ListDirTool));
+        reg.register(Arc::new(FindFilesTool));
         reg.register(Arc::new(GrepSearchTool));
         reg.register(Arc::new(BashTool));
         reg
@@ -423,9 +425,8 @@ impl Tool for BashTool {
         let parsed: BashArgs =
             serde_json::from_value(args).map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
 
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(&parsed.command);
-        apply_sandbox(&mut cmd, &ctx.sandbox).map_err(|e| ToolError::Execution(e.to_string()))?;
+        let mut cmd = build_sandboxed_shell_command(&parsed.command, &ctx.sandbox)
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
 
         let output = cmd
             .output()
@@ -450,6 +451,117 @@ impl Tool for BashTool {
                 output.status.code()
             )))
         }
+    }
+}
+
+pub struct EditFileTool;
+
+#[derive(Deserialize)]
+struct EditFileArgs {
+    path: String,
+    target: String,
+    replacement: String,
+}
+
+#[async_trait]
+impl Tool for EditFileTool {
+    fn name(&self) -> &'static str {
+        "edit_file"
+    }
+    fn description(&self) -> &'static str {
+        "Replace an exact target substring in a UTF-8 file and return a unified diff."
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "target": { "type": "string" },
+                "replacement": { "type": "string" }
+            },
+            "required": ["path", "target", "replacement"]
+        })
+    }
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> Result<ToolOutput, ToolError> {
+        let parsed: EditFileArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
+        let path = ctx.resolve_path(&parsed.path)?;
+        let original = tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|e| ToolError::Execution(format!("{}: {e}", path.display())))?;
+        if !original.contains(&parsed.target) {
+            return Ok(ToolOutput::err(format!(
+                "Target text not found in {}",
+                path.display()
+            )));
+        }
+        let updated = original.replacen(&parsed.target, &parsed.replacement, 1);
+        tokio::fs::write(&path, &updated)
+            .await
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+
+        let diff = TextDiff::from_lines(&original, &updated)
+            .unified_diff()
+            .header(&parsed.path, &parsed.path)
+            .to_string();
+        Ok(ToolOutput::ok(diff))
+    }
+}
+
+pub struct FindFilesTool;
+
+#[derive(Deserialize)]
+struct FindFilesArgs {
+    #[serde(default = "default_dot")]
+    path: String,
+    #[serde(default)]
+    substring: Option<String>,
+}
+
+#[async_trait]
+impl Tool for FindFilesTool {
+    fn name(&self) -> &'static str {
+        "find_files"
+    }
+    fn description(&self) -> &'static str {
+        "Walk workspace files respecting .gitignore, optionally filtering by path substring."
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "substring": { "type": "string" }
+            }
+        })
+    }
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> Result<ToolOutput, ToolError> {
+        let parsed: FindFilesArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
+        let root = ctx.resolve_path(&parsed.path)?;
+        let filter = parsed.substring;
+        let files = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for entry in WalkBuilder::new(&root).build().flatten() {
+                if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                let p = entry.path().to_string_lossy().to_string();
+                if let Some(ref f) = filter
+                    && !p.contains(f)
+                {
+                    continue;
+                }
+                out.push(p);
+                if out.len() >= 500 {
+                    break;
+                }
+            }
+            out
+        })
+        .await
+        .map_err(|e| ToolError::Execution(e.to_string()))?;
+        Ok(ToolOutput::ok(files.join("\n")))
     }
 }
 

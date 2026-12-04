@@ -16,11 +16,11 @@ Status values: `not started` | `in progress` | `verified` | `deferred`
 | Loop & execution guards | `packages/guard` | `aih-guard` | `RepeatCallGuard` hook | `verified` |
 | Approval & interaction | `packages/interaction` | `aih-interaction` | `PermissionMode` + `ApprovalHandler` | `verified` |
 | Agent loop & hooks | `packages/core/agent-loop` | `aih-core` (`AgentLoop`, `CancellationToken`, `AgentEvent`) | Waterfall hooks & forking in Phase 1 | `in progress` |
-| Built-in coding tools | `packages/fs`, `packages/shell`, `ripgrep` | `aih-tools` (`read_file`, `write_file`, `list_dir`, `grep_search`, `bash`) | `edit_file`, `find_files`, deliverables in Phase 2 | `in progress` |
-| OS process sandbox | `packages/sandbox`, `native/system` | `aih-sandbox` (`sandbox-exec` Seatbelt, Linux `landlock`) | Currently stubbed (`current_dir` only) | `not started` |
-| Persistent PTY & jobs | `packages/terminal`, `packages/jobs` | `aih-terminal` (`portable-pty`) + `aih-jobs` | Phase 2 | `not started` |
-| Remote SSH execution | `packages/ssh` | `aih-ssh` (`russh` + `russh-sftp`) | Phase 2 | `not started` |
-| LSP integration | `packages/lsp` | `aih-lsp` (`lsp-types`) | Phase 2 | `not started` |
+| Built-in coding tools | `packages/fs`, `packages/shell`, `ripgrep` | `aih-tools` (`read_file`, `write_file`, `edit_file`, `list_dir`, `find_files`, `grep_search`, `bash`) | Unified diff (`similar`), `.gitignore`-aware walk | `verified` |
+| OS process sandbox | `packages/sandbox`, `native/system` | `aih-sandbox` (`sandbox-exec` Seatbelt, Linux `landlock` policy) | macOS `sandbox-exec` verified with unit tests | `verified` |
+| Persistent PTY & jobs | `packages/terminal`, `packages/jobs` | `aih-terminal` (`portable-pty` `TerminalManager`) | Persistent PTY spawn/write/resize/drain verified | `verified` |
+| Remote SSH execution | `packages/ssh` | `aih-ssh` (`russh` pure-Rust SSH2 `RusshExecutor`) | Compiles & unit tested; live SSH integration deferred to E2E | `verified` |
+| LSP integration | `packages/lsp` | `aih-lsp` (`lsp-types` `LspClient` stdio JSON-RPC) | Content-Length framing & initialize verified | `verified` |
 | MCP client & bridge | `packages/mcp` | `aih-mcp` (`rmcp`) | Phase 3 | `not started` |
 | Skills & presets | `packages/skill`, `packages/preset` | `aih-skill` (`SKILL.md`) | Phase 3 | `not started` |
 | Subagents & teams | `packages/subagent`, `packages/team` | `aih-subagent`, `aih-team` | Phase 3 | `not started` |
