@@ -3,7 +3,16 @@
 **Branch:** `aiHarness`
 **Target:** Complete 1:1 feature parity with legacy DeepSeek Harness (`dsh`), rewritten 100% in **Rust** (zero Node, zero npm/Vite, zero Electron, zero Python) under the **aiHarness (`aih`)** brand.
 
-> This document is the target plan, not a claim that all listed crates or capabilities exist today. The baseline below describes the current scaffold; roadmap items remain planned until their phase exit criteria are met.
+> **Current Status (End of Session — Phases 1–4 Complete):**
+> - **Completed & Verified (`cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `wasm32-unknown-unknown` check):**
+>   - **Phase 1:** `aih-config` (layered profiles, presets, local no-auth), `aih-session` (`zstd`, `flock`, `fork`, FTS5), `aih-llm` (OpenAI-compat, Ollama, LM Studio, Anthropic, Gemini, Replay, Mock), `aih-context`, `aih-compaction`, `aih-guard`, `aih-interaction`, `aih-core` hooks/compaction/spill, `docs/parity-matrix.md`.
+>   - **Phase 2:** `aih-sandbox` (macOS `sandbox-exec` Seatbelt enforcement), `aih-tools` (`edit_file` with `similar` diffs, `find_files`), `aih-terminal` (`portable-pty`), `aih-lsp` (`lsp-types`), `aih-ssh` (`russh`).
+>   - **Phase 3:** `aih-mcp` (stdio JSON-RPC 2.0 + `ToolRegistry` bridge), `aih-skill` (`SKILL.md` catalog), `aih-subagent` (fresh/forked child turns), `aih-team` (`TaskBoard` + `TeamMessageBoard`), `aih-workflow` (`wasmtime` fuel-metered sandbox), `aih-planner` (`TodoBoard`, `GoalTracker`, `PlanState`, `ScheduleStore`).
+>   - **Phase 4:** `aih-web` (`WebFetchTool`, `html_to_readable_text`), `aih-connector` (GitHub/Slack/Discord/Generic webhook router), `aih-browser` (`BrowserTool` + `MockBrowserDriver`), `aih-computer-use` (fail-closed `ComputerUseTool` + `MockComputerDriver`), `aih-document` (`ReadDocumentTool`), `aih-sdk` (`SdkDispatcher` JSON-RPC 2.0 + `AcpMethod`).
+> - **Next Step When Resuming (Phase 5):**
+>   1. Live-wire `aih-ui` (Dioxus 0.6 Web WASM + Desktop) to `aih-server` REST + SSE/WS endpoints (session sidebar, streaming chat, tool/diff cards, approval modals).
+>   2. Embed compiled Dioxus WASM `dist/` into `aih-server` via `rust-embed` for single-binary `aih web`, and add `aih desktop` / `aih sdk` / `aih acp` / `aih import-dsh` subcommands in `aih-cli`.
+>   3. Add `aih-telemetry` (opt-in OpenTelemetry), concrete OS drivers (`chromiumoxide` / `xcap` / `enigo` / Linux `landlock`) behind feature flags, and live Ollama / LM Studio end-to-end smoke tests.
 
 ---
 
@@ -23,16 +32,12 @@
 
 ## 2. Current Baseline vs. Target Workspace
 
-### Already Scaffolded & Passing (`cargo test --workspace`)
-- `aih-config` — `$AIH_HOME` / `~/.aih/config.toml` & env overrides
-- `aih-session` — Append-only JSONL v1 log, `derive_messages()`, SQLite FTS5 index
-- `aih-llm` — `LlmProvider` trait, `OpenAiCompatibleProvider` SSE streaming, `MockLlmProvider`
-- `aih-sandbox` — `SandboxPolicy` stub
-- `aih-tools` — `Tool` trait, `ToolRegistry`, `ToolHook`, `read_file`, `write_file`, `list_dir`, `grep_search` (`ignore` + `grep-searcher`), `bash`
-- `aih-core` — `AgentLoop`, `Turn`/`Step` state machine, `CancellationToken`, `AgentEvent` broadcast
-- `aih-server` — `axum` REST + SSE server
-- `aih-ui` — Dioxus 0.6 starter shell (`web` WASM + `desktop` targets compile-checked)
-- `aih-cli` — `aih` CLI (`headless`, `web`, `sessions`, `--dump-config`)
+### Implemented & Verified Workspace Crates (27 Crates)
+- **Core & Config:** `aih-config`, `aih-session`, `aih-llm`, `aih-context`, `aih-compaction`, `aih-guard`, `aih-interaction`, `aih-core`
+- **Execution & Environment:** `aih-sandbox`, `aih-tools`, `aih-terminal`, `aih-lsp`, `aih-ssh`
+- **Extensibility & Planning:** `aih-mcp`, `aih-skill`, `aih-subagent`, `aih-team`, `aih-workflow`, `aih-planner`
+- **Web, Automation & Integrations:** `aih-web`, `aih-connector`, `aih-browser`, `aih-computer-use`, `aih-document`, `aih-sdk`
+- **Server, UI & CLI:** `aih-server`, `aih-ui` (Dioxus 0.6 starter shell), `aih-cli`
 
 ### Target Crate Dependency Graph
 
