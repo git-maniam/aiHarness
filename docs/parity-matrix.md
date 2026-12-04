@@ -21,11 +21,11 @@ Status values: `not started` | `in progress` | `verified` | `deferred`
 | Persistent PTY & jobs | `packages/terminal`, `packages/jobs` | `aih-terminal` (`portable-pty` `TerminalManager`) | Persistent PTY spawn/write/resize/drain verified | `verified` |
 | Remote SSH execution | `packages/ssh` | `aih-ssh` (`russh` pure-Rust SSH2 `RusshExecutor`) | Compiles & unit tested; live SSH integration deferred to E2E | `verified` |
 | LSP integration | `packages/lsp` | `aih-lsp` (`lsp-types` `LspClient` stdio JSON-RPC) | Content-Length framing & initialize verified | `verified` |
-| MCP client & bridge | `packages/mcp` | `aih-mcp` (`rmcp`) | Phase 3 | `not started` |
-| Skills & presets | `packages/skill`, `packages/preset` | `aih-skill` (`SKILL.md`) | Phase 3 | `not started` |
-| Subagents & teams | `packages/subagent`, `packages/team` | `aih-subagent`, `aih-team` | Phase 3 | `not started` |
-| Sandboxed workflows & plugins | `packages/ptc-runtime`, `packages/workflow`, `vendor/cordis` | `aih-workflow` + `aih-plugin-wasm` (`wasmtime`) | Phase 3 | `not started` |
-| Schedule, goal, todo, plan | `packages/schedule`, `goal`, `todo`, `plan` | `aih-schedule`, `aih-goal`, `aih-todo`, `aih-plan` | Phase 3 | `not started` |
+| MCP client & bridge | `packages/mcp` | `aih-mcp` (`McpClient`, `McpBridgeTool`) | Stdio JSON-RPC 2.0 + `ToolRegistry` bridge | `verified` |
+| Skills & presets | `packages/skill`, `packages/preset` | `aih-skill` (`SkillCatalog`, `LoadSkillTool`) | `SKILL.md` discovery & frontmatter parsing | `verified` |
+| Subagents & teams | `packages/subagent`, `packages/team` | `aih-subagent`, `aih-team` (`SubagentManager`, `TaskBoard`, `TeamMessageBoard`) | Fresh/forked child turns, task board, team messaging | `verified` |
+| Sandboxed workflows & plugins | `packages/ptc-runtime`, `packages/workflow`, `vendor/cordis` | `aih-workflow` (`wasmtime` `WasmSandbox`) | Fuel-metered WASM/WAT sandbox verified | `verified` |
+| Schedule, goal, todo, plan | `packages/schedule`, `goal`, `todo`, `plan` | `aih-planner` (`TodoBoard`, `GoalTracker`, `PlanState`, `ScheduleStore`) | Unit tested with JSON persistence | `verified` |
 | Web search & fetch | `packages/web` | `aih-web` | Phase 4 | `not started` |
 | Browser & computer use | `packages/browser-use`, `packages/computer-use` | `aih-browser` (`chromiumoxide`), `aih-computer-use` | Phase 4 | `not started` |
 | Office & PDF documents | `packages/document` | `aih-document` | Phase 4 | `not started` |
