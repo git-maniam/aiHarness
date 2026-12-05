@@ -1,9 +1,9 @@
 use aih_config::{AihConfig, ModelConfig, ProviderKind};
 use aih_core::{AgentEvent, AgentLoop};
 use aih_guard::RepeatCallGuard;
-use aih_interaction::{AlwaysAllowHandler, PermissionHook, PermissionMode};
+use aih_interaction::{AlwaysAllowHandler, ApprovalHandler, PermissionHook, PermissionMode};
 use aih_llm::{LlmProvider, build_provider, discover_models};
-use aih_server::{AppState, serve};
+use aih_server::{AppState, PendingApprovals, ServerApprovalHandler, serve};
 use aih_session::SessionStore;
 use aih_tools::{ToolContext, ToolRegistry};
 use clap::{Parser, Subcommand};
@@ -29,6 +29,9 @@ struct Cli {
 
     #[arg(long, global = true)]
     model: Option<String>,
+
+    #[arg(long, global = true, default_value = "workspace-write")]
+    permission_mode: String,
 
     #[arg(long, global = true)]
     dump_config: bool,
@@ -79,13 +82,18 @@ enum SessionAction {
     Search { query: String },
 }
 
-fn build_tools() -> Arc<ToolRegistry> {
+fn parse_permission_mode(raw: &str) -> PermissionMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "read-only" | "readonly" => PermissionMode::ReadOnly,
+        "full-access" | "full" => PermissionMode::FullAccess,
+        _ => PermissionMode::WorkspaceWrite,
+    }
+}
+
+fn build_tools(mode: PermissionMode, handler: Arc<dyn ApprovalHandler>) -> Arc<ToolRegistry> {
     let mut tools = ToolRegistry::with_builtins();
     tools.register_hook(Arc::new(RepeatCallGuard::new(5)));
-    tools.register_hook(Arc::new(PermissionHook::new(
-        PermissionMode::FullAccess,
-        Arc::new(AlwaysAllowHandler),
-    )));
+    tools.register_hook(Arc::new(PermissionHook::new(mode, handler)));
     Arc::new(tools)
 }
 
@@ -130,7 +138,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Some(Commands::Headless { prompt }) => {
             let llm = build_llm(&cfg)?;
-            let tools = build_tools();
+            let mode = parse_permission_mode(&cli.permission_mode);
+            let tools = build_tools(mode, Arc::new(AlwaysAllowHandler));
             let agent = AgentLoop::new(
                 store.clone(),
                 llm,
@@ -171,26 +180,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(p) => p,
                 Err(_) => Arc::new(aih_llm::MockLlmProvider::new(vec![])),
             };
-            let tools = build_tools();
-            let agent = Arc::new(
-                AgentLoop::new(
-                    store.clone(),
-                    llm,
-                    tools,
-                    &cfg.model.model,
-                    cfg.model.max_steps_per_turn,
-                )
-                .with_spill_dir(cfg.home_dir.join("spill")),
-            );
-            let state = AppState::new(cfg.clone(), store, agent);
+            let mode = parse_permission_mode(&cli.permission_mode);
+            let approvals: PendingApprovals = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+            let (events_tx, _) = tokio::sync::broadcast::channel(256);
+            let handler = Arc::new(ServerApprovalHandler {
+                events: events_tx.clone(),
+                pending: approvals.clone(),
+            });
+            let tools = build_tools(mode, handler);
+            let mut agent = AgentLoop::new(
+                store.clone(),
+                llm,
+                tools,
+                &cfg.model.model,
+                cfg.model.max_steps_per_turn,
+            )
+            .with_spill_dir(cfg.home_dir.join("spill"));
+            agent.events = events_tx;
+            let mut state = AppState::new(cfg.clone(), store, Arc::new(agent));
+            state.approvals = approvals;
             let h = host.unwrap_or(cfg.server.host);
             let p = port.unwrap_or(cfg.server.port);
             serve(state, &h, p).await?;
         }
         Some(Commands::Sdk) | Some(Commands::Acp) => {
             let llm = build_llm(&cfg)?;
+            let mode = parse_permission_mode(&cli.permission_mode);
             let agent = Arc::new(
-                AgentLoop::new(store, llm, build_tools(), &cfg.model.model, cfg.model.max_steps_per_turn)
+                AgentLoop::new(store, llm, build_tools(mode, Arc::new(AlwaysAllowHandler)), &cfg.model.model, cfg.model.max_steps_per_turn)
                     .with_spill_dir(cfg.home_dir.join("spill")),
             );
             let dispatcher = aih_sdk::SdkDispatcher::new(agent, &cfg.workspace_dir);
