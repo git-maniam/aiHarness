@@ -1,5 +1,6 @@
 use aih_config::AihConfig;
 use aih_core::{AgentError, AgentEvent, AgentLoop};
+use aih_interaction::{ApprovalDecision, ApprovalHandler};
 use aih_session::{SessionEvent, SessionId, SessionStore, SessionSummary};
 use aih_tools::ToolContext;
 use axum::extract::{Path, State};
@@ -8,11 +9,14 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+use ignore::WalkBuilder;
 use rust_embed::RustEmbed;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
@@ -23,11 +27,57 @@ use tower_http::cors::CorsLayer;
 #[folder = "web-dist/"]
 struct WebAssets;
 
+pub type PendingApprovals = Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>;
+
+/// Server-backed approval handler that broadcasts `ApprovalRequested` over SSE
+/// and awaits human resolution via `POST /api/approvals/{id}`.
+pub struct ServerApprovalHandler {
+    pub events: tokio::sync::broadcast::Sender<AgentEvent>,
+    pub pending: PendingApprovals,
+}
+
+#[async_trait::async_trait]
+impl ApprovalHandler for ServerApprovalHandler {
+    async fn request_approval(&self, tool_name: &str, args: &serde_json::Value) -> ApprovalDecision {
+        let approval_id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(approval_id.clone(), tx);
+        }
+        let _ = self.events.send(AgentEvent::ApprovalRequested {
+            session_id: String::new(),
+            approval_id: approval_id.clone(),
+            tool_name: tool_name.to_string(),
+            arguments_json: args.to_string(),
+        });
+        match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
+            Ok(Ok(decision)) => decision,
+            _ => {
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&approval_id);
+                ApprovalDecision::Deny("Approval timed out or cancelled".into())
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: AihConfig,
     pub store: Arc<SessionStore>,
     pub agent: Arc<AgentLoop>,
+    pub approvals: PendingApprovals,
+}
+
+impl AppState {
+    pub fn new(config: AihConfig, store: Arc<SessionStore>, agent: Arc<AgentLoop>) -> Self {
+        Self {
+            config,
+            store,
+            agent,
+            approvals: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -63,13 +113,44 @@ pub struct ChatResponse {
     pub reply: String,
 }
 
+#[derive(Serialize)]
+pub struct CancelResponse {
+    pub cancelled: bool,
+}
+
+#[derive(Deserialize)]
+pub struct ResolveApprovalRequest {
+    pub approved: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ResolveApprovalResponse {
+    pub resolved: bool,
+}
+
+#[derive(Serialize)]
+pub struct RedactedConfigResponse {
+    pub profile: String,
+    pub workspace_dir: String,
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    pub server_host: String,
+    pub server_port: u16,
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/api/config", get(get_config))
+        .route("/api/workspace/files", get(list_workspace_files))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/search", post(search_sessions))
         .route("/api/sessions/{id}/events", get(get_session_events))
         .route("/api/sessions/{id}/chat", post(chat))
+        .route("/api/sessions/{id}/cancel", post(cancel_session_turn))
+        .route("/api/approvals/{id}", post(resolve_approval))
         .route("/api/events/stream", get(stream_events))
         .fallback(get(web_asset))
         .layer(CorsLayer::permissive())
@@ -159,6 +240,72 @@ async fn chat(
     Ok(Json(ChatResponse { reply }))
 }
 
+async fn cancel_session_turn(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Json<CancelResponse> {
+    Json(CancelResponse {
+        cancelled: state.agent.cancel_session(&id),
+    })
+}
+
+async fn resolve_approval(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ResolveApprovalRequest>,
+) -> Result<Json<ResolveApprovalResponse>, (StatusCode, String)> {
+    let sender = state
+        .approvals
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
+    let Some(tx) = sender else {
+        return Err((StatusCode::NOT_FOUND, format!("Unknown approval id: {id}")));
+    };
+    let decision = if req.approved {
+        ApprovalDecision::Allow
+    } else {
+        ApprovalDecision::Deny(req.reason.unwrap_or_else(|| "Denied by user".into()))
+    };
+    let _ = tx.send(decision);
+    Ok(Json(ResolveApprovalResponse { resolved: true }))
+}
+
+async fn get_config(State(state): State<AppState>) -> Json<RedactedConfigResponse> {
+    Json(RedactedConfigResponse {
+        profile: state.config.profile.clone(),
+        workspace_dir: state.config.workspace_dir.to_string_lossy().to_string(),
+        provider: format!("{:?}", state.config.model.provider),
+        base_url: state.config.model.base_url.clone(),
+        model: state.config.model.model.clone(),
+        server_host: state.config.server.host.clone(),
+        server_port: state.config.server.port,
+    })
+}
+
+async fn list_workspace_files(State(state): State<AppState>) -> Json<Vec<String>> {
+    let root = state.config.workspace_dir.clone();
+    let files = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for entry in WalkBuilder::new(&root).build().flatten() {
+            if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                continue;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(&root) {
+                out.push(rel.to_string_lossy().to_string());
+            }
+            if out.len() >= 300 {
+                break;
+            }
+        }
+        out.sort();
+        out
+    })
+    .await
+    .unwrap_or_default();
+    Json(files)
+}
+
 fn encode_stream_event(result: Result<AgentEvent, BroadcastStreamRecvError>) -> Option<String> {
     match result {
         Ok(event) => serde_json::to_string(&event).ok(),
@@ -208,7 +355,7 @@ mod tests {
             StreamChunk::TextDelta("hello".into()), StreamChunk::Done,
         ]]));
         let agent = Arc::new(AgentLoop::new(store.clone(), llm, Arc::new(ToolRegistry::with_builtins()), "mock", 4));
-        let state = AppState { config, store, agent };
+        let state = AppState::new(config, store, agent);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
@@ -261,7 +408,7 @@ mod tests {
         let llm = Arc::new(MockLlmProvider::new(vec![vec![StreamChunk::TextDelta("first reply".into()), StreamChunk::Done]]));
         let mut agent = AgentLoop::new(store.clone(), llm, Arc::new(ToolRegistry::with_builtins()), "mock", 4);
         agent.add_hook(hook.clone());
-        let state = AppState { config, store, agent: Arc::new(agent) };
+        let state = AppState::new(config, store, Arc::new(agent));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/api/sessions/{}/chat", listener.local_addr().unwrap(), session.0);
         let server = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
@@ -292,6 +439,60 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_str(&encode_stream_event(result).unwrap()).unwrap();
         assert_eq!(payload["type"], "stream_lagged");
         assert_eq!(payload["missed"], 2);
+    }
+
+    #[tokio::test]
+    async fn exposes_redacted_config_workspace_files_and_approvals() {
+        let dir = std::env::temp_dir().join(format!("aih-srv-extra-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello.rs"), "fn main() {}").unwrap();
+
+        let store = Arc::new(SessionStore::open(&dir).unwrap());
+        let config = AihConfig { workspace_dir: dir.clone(), ..AihConfig::default() };
+        let llm = Arc::new(MockLlmProvider::new(vec![]));
+        let agent = Arc::new(AgentLoop::new(store.clone(), llm, Arc::new(ToolRegistry::with_builtins()), "mock", 4));
+        let state = AppState::new(config, store, agent.clone());
+        let approvals = state.approvals.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+
+        let client = reqwest::Client::new();
+        let cfg_resp: serde_json::Value = client.get(format!("{base}/api/config")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(cfg_resp["model"], "deepseek-chat");
+
+        let files: Vec<String> = client.get(format!("{base}/api/workspace/files")).send().await.unwrap().json().await.unwrap();
+        assert!(files.contains(&"hello.rs".to_string()));
+
+        let handler = ServerApprovalHandler {
+            events: agent.events.clone(),
+            pending: approvals.clone(),
+        };
+        let mut rx = agent.subscribe();
+        let ask = tokio::spawn(async move {
+            handler.request_approval("bash", &serde_json::json!({"command":"ls"})).await
+        });
+
+        let approval_id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AgentEvent::ApprovalRequested { approval_id, .. }) = rx.recv().await {
+                    return approval_id;
+                }
+            }
+        }).await.unwrap();
+
+        let resolved = client
+            .post(format!("{base}/api/approvals/{approval_id}"))
+            .json(&serde_json::json!({"approved": true}))
+            .send()
+            .await
+            .unwrap();
+        assert!(resolved.status().is_success());
+        assert_eq!(ask.await.unwrap(), ApprovalDecision::Allow);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
 }

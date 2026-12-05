@@ -7,10 +7,13 @@ license.workspace = true
 [dependencies]
 aih-config = { workspace = true }
 aih-core = { workspace = true }
+aih-interaction = { workspace = true }
 aih-session = { workspace = true }
 aih-tools = { workspace = true }
+async-trait = { workspace = true }
 axum = { workspace = true }
 futures = { workspace = true }
+ignore = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

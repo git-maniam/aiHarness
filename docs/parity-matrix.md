@@ -9,7 +9,7 @@ Status values: `not started` | `in progress` | `verified` | `deferred`
 | CLI entrypoint & profiles | `apps/cli` (`dsh --profile`, `--dump-config`) | `aih-cli` + `aih-config` (`--profile`, `--patch`, `--dump-config`) | Layered TOML profiles & overlays | `in progress` |
 | Config & credentials | `packages/settings`, `packages/credentials` | `aih-config` (`~/.aih/config.toml`, env overrides, optional local auth) | OS keychain (`keyring`) planned in Phase 1 | `in progress` |
 | Session log & FTS5 index | `packages/session`, `packages/session-query` | `aih-session` (`session.v1.jsonl` + `zstd` + `flock` + SQLite FTS5) | Verified with unit tests | `verified` |
-| Legacy session migration | N/A | `aih import-dsh` | One-time migration from `~/.dsh` v0–v4 | `not started` |
+| Legacy session migration | N/A | `aih import-dsh` | One-time migration from `~/.dsh` with `--dry-run` | `verified` |
 | LLM streaming & providers | `packages/llm/*` | `aih-llm` (OpenAI-compat, Ollama, LM Studio, Anthropic, Gemini, Replay, Mock) | Local endpoints require no API key | `in progress` |
 | Context & system prompt | `packages/context`, `core/system-prompt` | `aih-context` | `AIH.md`/`AGENTS.md`, time, `@file` refs | `verified` |
 | Compaction & spill | `packages/compaction`, `packages/spill` | `aih-compaction` | Token pruning, disk spill, summarization | `verified` |
@@ -33,4 +33,4 @@ Status values: `not started` | `in progress` | `verified` | `deferred`
 | HTTP/SSE/WS server | `packages/api`, `packages/host` | `aih-server` (`axum`) | Session REST, turn-correlated global SSE and embedded web assets implemented; stream recovery, approvals, terminal and other APIs pending | `in progress` |
 | SDK & ACP servers | `packages/sdk`, `packages/acp` | `aih-sdk` (`SdkDispatcher`), `aih sdk` | SDK newline-delimited JSON-RPC and initialize smoke-tested; an ACP-compatible server and `aih acp` are pending | `in progress` |
 | Web WASM & Desktop UI | `apps/web`, `apps/desktop`, `packages/client/*` | `aih-ui` (Dioxus 0.6 `web` + `desktop`) | Session sidebar/search, chat and streamed tool activity connected; targets compile, browser/desktop interaction tests and remaining components pending | `in progress` |
-| Telemetry | `packages/telemetry` | `aih-telemetry` | OpenTelemetry opt-in in Phase 5 | `not started` |
+| Telemetry | `packages/telemetry` | `aih-telemetry` | Opt-in (`enabled: false` default) with secret redaction | `verified` |

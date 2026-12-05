@@ -5,10 +5,9 @@ use aih_session::{SessionError, SessionEventKind, SessionId, SessionStore, deriv
 use aih_tools::{ToolContext, ToolRegistry};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::collections::HashSet;
-use std::sync::Mutex;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -36,6 +35,7 @@ pub enum AgentEvent {
     ToolStarted { session_id: String, turn_id: String, tool_name: String, arguments_json: String },
     ToolFinished { session_id: String, turn_id: String, tool_name: String, output: String, is_error: bool },
     Compacted { session_id: String, turn_id: String, compacted_events: usize },
+    ApprovalRequested { session_id: String, approval_id: String, tool_name: String, arguments_json: String },
     TurnEnded { session_id: String, turn_id: String, status: String },
 }
 
@@ -50,7 +50,7 @@ pub trait AgentHook: Send + Sync {
 }
 
 struct TurnLease {
-    active: Arc<Mutex<HashSet<String>>>,
+    active: Arc<Mutex<HashMap<String, CancellationToken>>>,
     session_id: String,
 }
 
@@ -61,7 +61,7 @@ impl Drop for TurnLease {
 }
 
 pub struct AgentLoop {
-    active_turns: Arc<Mutex<HashSet<String>>>,
+    active_turns: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub store: Arc<SessionStore>,
     pub llm: Arc<dyn LlmProvider>,
     pub tools: Arc<ToolRegistry>,
@@ -84,7 +84,7 @@ impl AgentLoop {
     ) -> Self {
         let (events, _) = broadcast::channel(256);
         Self {
-            active_turns: Arc::new(Mutex::new(HashSet::new())),
+            active_turns: Arc::new(Mutex::new(HashMap::new())),
             store,
             llm,
             tools,
@@ -111,6 +111,17 @@ impl AgentLoop {
         self.events.subscribe()
     }
 
+    /// Cancels an active turn for `session_id` if one is currently running.
+    pub fn cancel_session(&self, session_id: &str) -> bool {
+        let active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(token) = active.get(session_id) {
+            token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Runs a full multi-step turn: ensures system context, logs user input,
     /// compacts history if needed, streams model responses, executes requested tools
     /// (spilling oversized outputs), and loops until completion or cancellation.
@@ -135,9 +146,10 @@ impl AgentLoop {
     ) -> Result<String, AgentError> {
         {
             let mut active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-            if !active.insert(session_id.0.clone()) {
+            if active.contains_key(&session_id.0) {
                 return Err(AgentError::TurnInProgress(session_id.0.clone()));
             }
+            active.insert(session_id.0.clone(), cancel.clone());
         }
         let _lease = TurnLease { active: self.active_turns.clone(), session_id: session_id.0.clone() };
         let turn_id = turn_id.to_string();
@@ -253,14 +265,31 @@ impl AgentLoop {
             let sid = session_id.0.clone();
             let tx = self.events.clone();
             let stream_turn_id = turn_id.clone();
-            let (text, tool_calls) = collect_stream(stream, move |delta| {
-                let _ = tx.send(AgentEvent::TextDelta {
-                    session_id: sid.clone(),
-                    turn_id: stream_turn_id.clone(),
-                    delta: delta.to_string(),
-                });
-            })
-            .await?;
+            let stream_res = tokio::select! {
+                _ = cancel.cancelled() => {
+                    let _ = self.store.append(
+                        session_id,
+                        SessionEventKind::TurnEnd {
+                            turn_id: turn_id.clone(),
+                            status: "cancelled".into(),
+                        },
+                    );
+                    let _ = self.events.send(AgentEvent::TurnEnded {
+                        session_id: session_id.0.clone(),
+                        turn_id,
+                        status: "cancelled".into(),
+                    });
+                    return Err(AgentError::Cancelled);
+                }
+                res = collect_stream(stream, move |delta| {
+                    let _ = tx.send(AgentEvent::TextDelta {
+                        session_id: sid.clone(),
+                        turn_id: stream_turn_id.clone(),
+                        delta: delta.to_string(),
+                    });
+                }) => res,
+            };
+            let (text, tool_calls) = stream_res?;
 
             self.store.append(
                 session_id,
@@ -449,7 +478,7 @@ mod tests {
         assert!(matches!(err, AgentError::TurnInProgress(_)));
         hook.release.notify_one();
         assert_eq!(task.await.unwrap().unwrap(), "ok");
-        assert!(!agent.active_turns.lock().unwrap().contains(&session.0));
+        assert!(!agent.active_turns.lock().unwrap().contains_key(&session.0));
         let events = store.read_events(&session).unwrap();
         assert_eq!(events.iter().filter(|e| matches!(e.kind, SessionEventKind::UserMessage { .. })).count(), 1);
         let _ = std::fs::remove_dir_all(dir);

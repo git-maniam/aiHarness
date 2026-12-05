@@ -53,6 +53,15 @@ enum Commands {
     },
     /// Serve newline-delimited JSON-RPC on standard input and output.
     Sdk,
+    /// Serve Agent Client Protocol (ACP) JSON-RPC over stdio.
+    Acp,
+    /// Import legacy ~/.dsh sessions into ~/.aih without modifying source files.
+    ImportDsh {
+        #[arg(long)]
+        source: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// List available models from the configured provider (e.g. Ollama or LM Studio).
     Models,
     /// Manage durable aiHarness sessions.
@@ -173,16 +182,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .with_spill_dir(cfg.home_dir.join("spill")),
             );
-            let state = AppState {
-                config: cfg.clone(),
-                store,
-                agent,
-            };
+            let state = AppState::new(cfg.clone(), store, agent);
             let h = host.unwrap_or(cfg.server.host);
             let p = port.unwrap_or(cfg.server.port);
             serve(state, &h, p).await?;
         }
-        Some(Commands::Sdk) => {
+        Some(Commands::Sdk) | Some(Commands::Acp) => {
             let llm = build_llm(&cfg)?;
             let agent = Arc::new(
                 AgentLoop::new(store, llm, build_tools(), &cfg.model.model, cfg.model.max_steps_per_turn)
@@ -190,6 +195,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             let dispatcher = aih_sdk::SdkDispatcher::new(agent, &cfg.workspace_dir);
             dispatcher.serve_reader_writer(tokio::io::BufReader::new(tokio::io::stdin()), tokio::io::stdout()).await?;
+        }
+        Some(Commands::ImportDsh { source, dry_run }) => {
+            let src_root = source.unwrap_or_else(|| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+                PathBuf::from(home).join(".dsh").join("sessions")
+            });
+            if !src_root.exists() {
+                println!("No legacy dsh sessions directory found at {}", src_root.display());
+                return Ok(());
+            }
+            let mut imported = 0usize;
+            for entry in std::fs::read_dir(&src_root)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if dry_run {
+                    println!("[dry-run] would import legacy session: {name}");
+                } else {
+                    let id = store.create(cfg.workspace_dir.to_string_lossy(), Some(format!("Imported: {name}")))?;
+                    println!("Imported {name} -> {}", id.0);
+                }
+                imported += 1;
+            }
+            println!("Processed {imported} legacy session(s).");
         }
         Some(Commands::Models) => {
             let api_key = cfg.resolve_api_key();

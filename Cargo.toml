@@ -25,6 +25,7 @@ members = [
     "crates/aih-computer-use",
     "crates/aih-document",
     "crates/aih-sdk",
+    "crates/aih-telemetry",
     "crates/aih-core",
     "crates/aih-server",
     "crates/aih-ui",
