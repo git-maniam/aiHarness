@@ -12,3 +12,6 @@
 # Generated Dioxus assets, embedded by aih-server at compile time
 /crates/aih-server/web-dist/*
 !/crates/aih-server/web-dist/.gitkeep
+
+# Editor settings
+/.vscode/

@@ -4,7 +4,7 @@
 
 ![aiHarness app icon](crates/aih-ui/assets/app-icon.png)
 
-The workspace targets Rust 2024 across **27 crates** covering configuration, append-only JSONL+zstd sessions with SQLite FTS5 search, multi-provider LLM streaming (OpenAI-compatible/DeepSeek, Ollama, LM Studio, Anthropic, Gemini), OS sandboxing (macOS `sandbox-exec` Seatbelt), coding/PTY/LSP/SSH tools, MCP, skills, subagents, team task boards, `wasmtime` sandboxed workflows, web/browser/computer-use/document integrations, an Axum HTTP/SSE server, a Dioxus 0.6 Web WASM + Desktop UI shell, and the `aih` CLI.
+The workspace targets Rust 2024 across **29 crates** covering configuration, append-only JSONL+zstd sessions with SQLite FTS5 search, multi-provider LLM streaming (OpenAI-compatible/DeepSeek, Ollama, LM Studio, Anthropic, Gemini), OS sandboxing (macOS `sandbox-exec` Seatbelt), coding/PTY/LSP/SSH tools, MCP, skills, subagents, team task boards, `wasmtime` sandboxed workflows, web/browser/computer-use/document integrations, an Axum HTTP/SSE server, a Dioxus 0.6 Web WASM + Desktop UI shell, and the `aih` CLI.
 
 > See [PLAN.md](PLAN.md) for the full 5-phase roadmap and resume point (**Phase 5**: live-wiring `aih-ui` to `aih-server`, `rust-embed` WASM bundling, and `aih sdk`/`acp`/`import-dsh` CLI commands), and [docs/parity-matrix.md](docs/parity-matrix.md) for capability status.
 
@@ -64,7 +64,7 @@ cargo run -p aih-ui --features desktop
 cargo check -p aih-ui --features web --target wasm32-unknown-unknown
 ```
 
-## Workspace map (27 crates)
+## Workspace map (29 crates)
 
 | Group | Crates | Role |
 |---|---|---|

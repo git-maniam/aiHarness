@@ -3,8 +3,10 @@
 **Branch:** `aiHarness`
 **Target:** Complete 1:1 feature parity with legacy DeepSeek Harness (`dsh`), rewritten 100% in **Rust** (zero Node, zero npm/Vite, zero Electron, zero Python) under the **aiHarness (`aih`)** brand.
 
-> **Current Status / Resume Bookmark (December 5, 2026 — Phase 5 Mostly Complete):**
-> - **Completed & Verified (`cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `wasm32-unknown-unknown`, `desktop`):**
+> **Current Status / Resume Bookmark (December 5, 2026 — Phase 5 in progress):**
+> - **Re-verified 2026-12-05:** `cargo clippy --workspace --all-targets -- -D warnings` exit 0; `cargo test --workspace` 67 passed; `cargo check -p aih-ui` passes for `web` (wasm32) and `desktop`. **Failing:** `cargo fmt --all -- --check` (110 hunks). Read `CLAUDE.md` → "Resume state" for the full list of corrections to this bookmark.
+> - **Corrections to the items below:** `aih acp` is an alias of `aih sdk` (the same JSON-RPC dispatcher), not an ACP server. `aih import-dsh` creates empty session stubs and does not migrate messages/events. Several Phase 1–4 items listed as complete are still `in progress` in `docs/parity-matrix.md`.
+> - **Completed (per earlier recorded checks; see the corrections above):**
 >   - **Phase 1:** `aih-config` (layered profiles, presets, local no-auth), `aih-session` (`zstd`, `flock`, `fork`, FTS5), `aih-llm` (OpenAI-compat, Ollama, LM Studio, Anthropic, Gemini, Replay, Mock), `aih-context`, `aih-compaction`, `aih-guard`, `aih-interaction`, `aih-core` hooks/compaction/spill/cancel, `docs/parity-matrix.md`.
 >   - **Phase 2:** `aih-sandbox` (macOS `sandbox-exec` Seatbelt + Linux `landlock` ABI V3 enforcement), `aih-tools` (`edit_file` with `similar` diffs, `find_files`), `aih-terminal` (`portable-pty`), `aih-lsp` (`lsp-types`), `aih-ssh` (`russh`).
 >   - **Phase 3:** `aih-mcp` (stdio JSON-RPC 2.0 + `ToolRegistry` bridge), `aih-skill` (`SKILL.md` catalog), `aih-subagent` (fresh/forked child turns), `aih-team` (`TaskBoard` + `TeamMessageBoard`), `aih-workflow` (`wasmtime` fuel-metered sandbox), `aih-planner` (`TodoBoard`, `GoalTracker`, `PlanState`, `ScheduleStore`).
@@ -38,7 +40,7 @@
 
 ## 2. Current Baseline vs. Target Workspace
 
-### Current Workspace Crates (28 Crates)
+### Current Workspace Crates (29 Crates, per `Cargo.toml`)
 - **Core & Config:** `aih-config`, `aih-session`, `aih-llm`, `aih-context`, `aih-compaction`, `aih-guard`, `aih-interaction`, `aih-core`
 - **Execution & Environment:** `aih-sandbox`, `aih-tools`, `aih-terminal`, `aih-lsp`, `aih-ssh`
 - **Extensibility & Planning:** `aih-mcp`, `aih-skill`, `aih-subagent`, `aih-team`, `aih-workflow`, `aih-planner`
