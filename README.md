@@ -36,7 +36,11 @@ cargo run -p aih-cli -- --provider lmstudio --model local-model headless "Summar
 ### Server, config & sessions
 ```sh
 # Start the local HTTP/SSE server (defaults to 127.0.0.1:3080)
+# Build embedded UI assets first with scripts/build-web.sh
 cargo run -p aih-cli -- web
+
+# Serve newline-delimited JSON-RPC over stdin/stdout
+cargo run -p aih-cli -- sdk
 
 # Inspect effective configuration (supports --profile and --patch overlays)
 cargo run -p aih-cli -- --dump-config
@@ -49,6 +53,8 @@ cargo run -p aih-cli -- sessions search "ownership"
 Configuration loads from `$AIH_HOME/config.toml` (default `~/.aih/config.toml`), `$AIH_HOME/profiles/<profile>.toml`, `--patch` TOML overlays, and `AIH_PROVIDER`, `AIH_BASE_URL`, `AIH_MODEL`, `AIH_PROFILE`, `AIH_API_KEY_ENV` environment variables.
 
 ## UI development (Dioxus 0.6)
+
+Install the Dioxus 0.6 CLI (`dx`) and run `scripts/build-web.sh` to build the web UI and embed it in the release `aih` binary. Without generated assets the API remains available, but the server returns 404 for the UI. The desktop UI connects to `http://127.0.0.1:3080` by default; set `AIH_SERVER_URL` at compile time to override it.
 
 ```sh
 # Launch native Desktop GUI

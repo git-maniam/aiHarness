@@ -14,7 +14,7 @@ Status values: `not started` | `in progress` | `verified` | `deferred`
 | Context & system prompt | `packages/context`, `core/system-prompt` | `aih-context` | `AIH.md`/`AGENTS.md`, time, `@file` refs | `verified` |
 | Compaction & spill | `packages/compaction`, `packages/spill` | `aih-compaction` | Token pruning, disk spill, summarization | `verified` |
 | Loop & execution guards | `packages/guard` | `aih-guard` | `RepeatCallGuard` hook | `verified` |
-| Approval & interaction | `packages/interaction` | `aih-interaction` | `PermissionMode` + `ApprovalHandler` | `verified` |
+| Approval & interaction | `packages/interaction` | `aih-interaction` | Permission handler primitives tested; CLI uses full access and interactive server/UI approvals are pending | `in progress` |
 | Agent loop & hooks | `packages/core/agent-loop` | `aih-core` (`AgentLoop`, `CancellationToken`, `AgentEvent`) | Waterfall hooks & forking in Phase 1 | `in progress` |
 | Built-in coding tools | `packages/fs`, `packages/shell`, `ripgrep` | `aih-tools` (`read_file`, `write_file`, `edit_file`, `list_dir`, `find_files`, `grep_search`, `bash`) | Unified diff (`similar`), `.gitignore`-aware walk | `verified` |
 | OS process sandbox | `packages/sandbox`, `native/system` | `aih-sandbox` (`sandbox-exec` Seatbelt, Linux `landlock` policy) | macOS `sandbox-exec` verified with unit tests | `verified` |
@@ -27,10 +27,10 @@ Status values: `not started` | `in progress` | `verified` | `deferred`
 | Sandboxed workflows & plugins | `packages/ptc-runtime`, `packages/workflow`, `vendor/cordis` | `aih-workflow` (`wasmtime` `WasmSandbox`) | Fuel-metered WASM/WAT sandbox verified | `verified` |
 | Schedule, goal, todo, plan | `packages/schedule`, `goal`, `todo`, `plan` | `aih-planner` (`TodoBoard`, `GoalTracker`, `PlanState`, `ScheduleStore`) | Unit tested with JSON persistence | `verified` |
 | Web search & fetch | `packages/web` | `aih-web` (`WebFetchTool`, `html_to_readable_text`, `WebSearchProvider`) | HTTP/HTTPS validation & bounded fetch | `verified` |
-| Browser & computer use | `packages/browser-use`, `packages/computer-use` | `aih-browser` (`BrowserTool`), `aih-computer-use` (`ComputerUseTool`) | Trait + fail-closed safety gate + mock driver verified | `verified` |
+| Browser & computer use | `packages/browser-use`, `packages/computer-use` | `aih-browser` (`BrowserTool`), `aih-computer-use` (`ComputerUseTool`) | Trait, fail-closed gate and mock drivers tested; concrete OS and browser drivers pending | `in progress` |
 | Office & PDF documents | `packages/document` | `aih-document` (`ReadDocumentTool`, `extract_text`) | Format detection & bounded text extraction | `verified` |
 | Webhooks & IM connectors | `packages/connector`, `vendor/im` | `aih-connector` (`ConnectorRegistry`, `build_webhook_router`) | GitHub/Slack/Discord/Generic webhook normalization | `verified` |
-| HTTP/SSE/WS server | `packages/api`, `packages/host` | `aih-server` (`axum`) | Loopback by default; `rust-embed` WASM in Phase 5 | `in progress` |
-| SDK & ACP servers | `packages/sdk`, `packages/acp` | `aih-sdk` (`SdkDispatcher`, `AcpMethod`) | Stdio JSON-RPC 2.0 + ACP dispatch verified | `verified` |
-| Web WASM & Desktop UI | `apps/web`, `apps/desktop`, `packages/client/*` | `aih-ui` (Dioxus 0.6 `web` + `desktop`) | Starter shell compile-checked; live wiring in Phase 5 | `in progress` |
+| HTTP/SSE/WS server | `packages/api`, `packages/host` | `aih-server` (`axum`) | Session REST, turn-correlated global SSE and embedded web assets implemented; stream recovery, approvals, terminal and other APIs pending | `in progress` |
+| SDK & ACP servers | `packages/sdk`, `packages/acp` | `aih-sdk` (`SdkDispatcher`), `aih sdk` | SDK newline-delimited JSON-RPC and initialize smoke-tested; an ACP-compatible server and `aih acp` are pending | `in progress` |
+| Web WASM & Desktop UI | `apps/web`, `apps/desktop`, `packages/client/*` | `aih-ui` (Dioxus 0.6 `web` + `desktop`) | Session sidebar/search, chat and streamed tool activity connected; targets compile, browser/desktop interaction tests and remaining components pending | `in progress` |
 | Telemetry | `packages/telemetry` | `aih-telemetry` | OpenTelemetry opt-in in Phase 5 | `not started` |

@@ -6,6 +6,8 @@ use aih_tools::{ToolContext, ToolRegistry};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::collections::HashSet;
+use std::sync::Mutex;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -18,6 +20,8 @@ pub enum AgentError {
     Session(#[from] SessionError),
     #[error("LLM error: {0}")]
     Llm(#[from] LlmError),
+    #[error("another turn is already running for session {0}")]
+    TurnInProgress(String),
     #[error("turn cancelled")]
     Cancelled,
     #[error("max steps ({0}) exceeded for turn")]
@@ -28,10 +32,10 @@ pub enum AgentError {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
     TurnStarted { session_id: String, turn_id: String },
-    TextDelta { session_id: String, delta: String },
-    ToolStarted { session_id: String, tool_name: String, arguments_json: String },
-    ToolFinished { session_id: String, tool_name: String, output: String, is_error: bool },
-    Compacted { session_id: String, compacted_events: usize },
+    TextDelta { session_id: String, turn_id: String, delta: String },
+    ToolStarted { session_id: String, turn_id: String, tool_name: String, arguments_json: String },
+    ToolFinished { session_id: String, turn_id: String, tool_name: String, output: String, is_error: bool },
+    Compacted { session_id: String, turn_id: String, compacted_events: usize },
     TurnEnded { session_id: String, turn_id: String, status: String },
 }
 
@@ -45,7 +49,19 @@ pub trait AgentHook: Send + Sync {
     }
 }
 
+struct TurnLease {
+    active: Arc<Mutex<HashSet<String>>>,
+    session_id: String,
+}
+
+impl Drop for TurnLease {
+    fn drop(&mut self) {
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.session_id);
+    }
+}
+
 pub struct AgentLoop {
+    active_turns: Arc<Mutex<HashSet<String>>>,
     pub store: Arc<SessionStore>,
     pub llm: Arc<dyn LlmProvider>,
     pub tools: Arc<ToolRegistry>,
@@ -68,6 +84,7 @@ impl AgentLoop {
     ) -> Self {
         let (events, _) = broadcast::channel(256);
         Self {
+            active_turns: Arc::new(Mutex::new(HashSet::new())),
             store,
             llm,
             tools,
@@ -104,7 +121,26 @@ impl AgentLoop {
         user_prompt: impl Into<String>,
         cancel: CancellationToken,
     ) -> Result<String, AgentError> {
-        let turn_id = Uuid::new_v4().to_string();
+        self.run_turn_with_id(session_id, tool_ctx, user_prompt, cancel, Uuid::new_v4()).await
+    }
+
+    /// Run a turn with a caller-provided identifier for correlating streamed events.
+    pub async fn run_turn_with_id(
+        &self,
+        session_id: &SessionId,
+        tool_ctx: &ToolContext,
+        user_prompt: impl Into<String>,
+        cancel: CancellationToken,
+        turn_id: Uuid,
+    ) -> Result<String, AgentError> {
+        {
+            let mut active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            if !active.insert(session_id.0.clone()) {
+                return Err(AgentError::TurnInProgress(session_id.0.clone()));
+            }
+        }
+        let _lease = TurnLease { active: self.active_turns.clone(), session_id: session_id.0.clone() };
+        let turn_id = turn_id.to_string();
         self.store.append(
             session_id,
             SessionEventKind::TurnStart {
@@ -179,6 +215,7 @@ impl AgentLoop {
                 )?;
                 let _ = self.events.send(AgentEvent::Compacted {
                     session_id: session_id.0.clone(),
+                    turn_id: turn_id.clone(),
                     compacted_events: compacted_count,
                 });
                 events = self.store.read_events(session_id)?;
@@ -215,9 +252,11 @@ impl AgentLoop {
 
             let sid = session_id.0.clone();
             let tx = self.events.clone();
+            let stream_turn_id = turn_id.clone();
             let (text, tool_calls) = collect_stream(stream, move |delta| {
                 let _ = tx.send(AgentEvent::TextDelta {
                     session_id: sid.clone(),
+                    turn_id: stream_turn_id.clone(),
                     delta: delta.to_string(),
                 });
             })
@@ -258,6 +297,7 @@ impl AgentLoop {
             for call in tool_calls {
                 let _ = self.events.send(AgentEvent::ToolStarted {
                     session_id: session_id.0.clone(),
+                    turn_id: turn_id.clone(),
                     tool_name: call.name.clone(),
                     arguments_json: call.arguments_json.clone(),
                 });
@@ -286,6 +326,7 @@ impl AgentLoop {
 
                 let _ = self.events.send(AgentEvent::ToolFinished {
                     session_id: session_id.0.clone(),
+                    turn_id: turn_id.clone(),
                     tool_name: call.name,
                     output: bounded_output,
                     is_error: out.is_error,
@@ -343,17 +384,29 @@ mod tests {
             8,
         );
 
+        let mut events = agent.subscribe();
+        let turn_id = Uuid::new_v4();
         let result = agent
-            .run_turn(
+            .run_turn_with_id(
                 &session_id,
                 &ToolContext::new(&dir),
                 "Write a note",
                 CancellationToken::new(),
+                turn_id,
             )
             .await
             .expect("turn succeeds");
 
         assert_eq!(result, "Created note.txt");
+        let mut kinds = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            let json = serde_json::to_value(&event).unwrap();
+            assert_eq!(json["turn_id"], turn_id.to_string());
+            kinds.push(json["type"].as_str().unwrap().to_string());
+        }
+        assert!(kinds.contains(&"tool_started".to_string()));
+        assert!(kinds.contains(&"tool_finished".to_string()));
+        assert!(kinds.contains(&"text_delta".to_string()));
         assert_eq!(
             tokio::fs::read_to_string(dir.join("note.txt"))
                 .await
@@ -363,4 +416,43 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[tokio::test]
+    async fn overlapping_turns_are_rejected_and_session_is_released() {
+        struct BlockingHook {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        #[async_trait]
+        impl AgentHook for BlockingHook {
+            async fn pre_step(&self, _: &SessionId, _: &mut String) -> Result<(), AgentError> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("aih-core-turn-test-{}", Uuid::new_v4()));
+        let store = Arc::new(SessionStore::open(&dir).unwrap());
+        let session = store.create(dir.to_string_lossy(), None).unwrap();
+        let hook = Arc::new(BlockingHook { entered: tokio::sync::Notify::new(), release: tokio::sync::Notify::new() });
+        let mut agent = AgentLoop::new(store.clone(), Arc::new(MockLlmProvider::new(vec![vec![StreamChunk::TextDelta("ok".into()), StreamChunk::Done]])), Arc::new(ToolRegistry::with_builtins()), "mock", 4);
+        agent.add_hook(hook.clone());
+        let agent = Arc::new(agent);
+        let context = ToolContext::new(&dir);
+        let task = {
+            let agent = agent.clone();
+            let session = session.clone();
+            let context = context.clone();
+            tokio::spawn(async move { agent.run_turn(&session, &context, "first", CancellationToken::new()).await })
+        };
+        hook.entered.notified().await;
+        let err = agent.run_turn(&session, &context, "second", CancellationToken::new()).await.unwrap_err();
+        assert!(matches!(err, AgentError::TurnInProgress(_)));
+        hook.release.notify_one();
+        assert_eq!(task.await.unwrap().unwrap(), "ok");
+        assert!(!agent.active_turns.lock().unwrap().contains(&session.0));
+        let events = store.read_events(&session).unwrap();
+        assert_eq!(events.iter().filter(|e| matches!(e.kind, SessionEventKind::UserMessage { .. })).count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
 }

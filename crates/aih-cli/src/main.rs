@@ -51,6 +51,8 @@ enum Commands {
         #[arg(long)]
         port: Option<u16>,
     },
+    /// Serve newline-delimited JSON-RPC on standard input and output.
+    Sdk,
     /// List available models from the configured provider (e.g. Ollama or LM Studio).
     Models,
     /// Manage durable aiHarness sessions.
@@ -85,6 +87,7 @@ fn build_llm(cfg: &AihConfig) -> Result<Arc<dyn LlmProvider>, String> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "aih=info".into()),
@@ -178,6 +181,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let h = host.unwrap_or(cfg.server.host);
             let p = port.unwrap_or(cfg.server.port);
             serve(state, &h, p).await?;
+        }
+        Some(Commands::Sdk) => {
+            let llm = build_llm(&cfg)?;
+            let agent = Arc::new(
+                AgentLoop::new(store, llm, build_tools(), &cfg.model.model, cfg.model.max_steps_per_turn)
+                    .with_spill_dir(cfg.home_dir.join("spill")),
+            );
+            let dispatcher = aih_sdk::SdkDispatcher::new(agent, &cfg.workspace_dir);
+            dispatcher.serve_reader_writer(tokio::io::BufReader::new(tokio::io::stdin()), tokio::io::stdout()).await?;
         }
         Some(Commands::Models) => {
             let api_key = cfg.resolve_api_key();

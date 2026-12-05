@@ -15,6 +15,7 @@ aih-guard = { workspace = true }
 aih-interaction = { workspace = true }
 aih-llm = { workspace = true }
 aih-server = { workspace = true }
+aih-sdk = { path = "../aih-sdk" }
 aih-session = { workspace = true }
 aih-tools = { workspace = true }
 clap = { workspace = true }

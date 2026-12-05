@@ -79,3 +79,15 @@ aih-guard = { path = "crates/aih-guard" }
 aih-interaction = { path = "crates/aih-interaction" }
 aih-core = { path = "crates/aih-core" }
 aih-server = { path = "crates/aih-server" }
+
+[profile]
+
+[profile.wasm-dev]
+inherits = "dev"
+opt-level = 1
+
+[profile.server-dev]
+inherits = "dev"
+
+[profile.android-dev]
+inherits = "dev"

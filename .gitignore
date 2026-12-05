@@ -8,3 +8,7 @@
 
 # Added by MD Pretty View — Markdown Preview Enhanced pan/zoom assets
 .crossnote/
+
+# Generated Dioxus assets, embedded by aih-server at compile time
+/crates/aih-server/web-dist/*
+!/crates/aih-server/web-dist/.gitkeep
