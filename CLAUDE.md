@@ -49,7 +49,8 @@ Config lives in `$AIH_HOME` (default `~/.aih`): `config.toml`, `profiles/<name>.
 
 **Approval handlers differ by front end, and this matters:**
 - `web` uses `ServerApprovalHandler`, which emits an approval event and waits for `POST /api/approvals/{id}`.
-- `headless`, `sdk`, and `acp` use `AlwaysAllowHandler`: any call the permission mode would ask about is approved automatically.
+- `headless`, `sdk`, and `acp` use `AlwaysDenyHandler`: any call the permission mode would ask about is denied, with a message pointing at `--permission-mode full-access`. Under the default `workspace-write`, that means `bash` is denied in these commands. Do not prompt on stdin in `sdk`/`acp` (it is the JSON-RPC channel); real approval there means a JSON-RPC request to the client, which belongs to the ACP work.
+- `--permission-mode` only accepts `read-only`, `workspace-write`, `full-access` (and the aliases `readonly`, `full`); anything else is a CLI error.
 
 **Front ends share the loop, not the logic.**
 - `aih-server` (Axum): REST for sessions, chat, cancel, approvals, and workspace files; `/api/events/stream` SSE fed from the loop's broadcast; serves the embedded WASM UI via `rust-embed`.
@@ -75,13 +76,15 @@ Checked against the code, not just the docs:
   - `aih import-dsh` only creates an empty session per legacy directory, titled `Imported: <name>`. It does not copy messages or events. Yet `docs/parity-matrix.md` marks migration `verified`. Treat it as `in progress` until events are actually migrated.
   - `PLAN.md` says `aih acp` is done; the code and the Phase 5 pending list say it isn't.
   - `PLAN.md` says Phases 1–4 are complete; the parity matrix still lists config, LLM, approvals, agent loop, browser/computer-use, server, SDK, and UI as `in progress`. Trust the matrix for status and update it with evidence.
-- **Silent fallback:** `aih web` swaps in an empty `MockLlmProvider` if the provider fails to build, so chat returns nothing instead of an error.
+- **Provider failure in `aih web`:** if the provider can't be built (e.g. no API key), the server still starts so sessions and history stay browsable, prints a warning to stderr, and every chat returns HTTP 500 with the reason (`UnavailableLlmProvider`). Earlier versions swapped in an empty `MockLlmProvider` that answered "Done." to everything; that is fixed.
+
+- **Known turn-lifecycle gaps (`aih-core::run_turn_with_id`):** when the provider fails before streaming starts, the session log gets `TurnEnd{status:"error"}` but no `AgentEvent::TurnEnded` is broadcast (the UI is fine because it clears on the HTTP response). When a stream fails mid-way (`stream_res?`), neither is written. Fix both together if you touch turn error handling.
 
 ## Security posture (before exposing anything)
 
 - `aih web` binds `127.0.0.1` by default (`crates/aih-config/src/lib.rs`), but `--host` can override it with no authentication.
 - `aih-server` uses `CorsLayer::permissive()` (`crates/aih-server/src/lib.rs`). PLAN §6 requires an explicit CORS policy and auth/origin/CSRF handling before any non-loopback use.
-- Auto-approval in `headless`/`sdk`/`acp` (see above) is the largest practical risk for scripted use.
+- `headless`/`sdk`/`acp` no longer auto-approve (fixed); `--permission-mode full-access` is now the explicit opt-in to run `bash` there.
 
 ## Open decisions (PLAN §6, not yet made)
 

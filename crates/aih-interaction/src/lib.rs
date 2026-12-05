@@ -31,7 +31,9 @@ pub struct AlwaysDenyHandler;
 #[async_trait]
 impl ApprovalHandler for AlwaysDenyHandler {
     async fn request_approval(&self, tool_name: &str, _args: &serde_json::Value) -> ApprovalDecision {
-        ApprovalDecision::Deny(format!("Tool '{tool_name}' denied by non-interactive policy"))
+        ApprovalDecision::Deny(format!(
+            "Tool '{tool_name}' requires approval and none is available in this non-interactive mode; rerun with --permission-mode full-access to allow it"
+        ))
     }
 }
 
@@ -96,6 +98,22 @@ mod tests {
         assert!(hook.pre_execute("read_file", &mut args).await.is_ok());
         assert!(hook.pre_execute("write_file", &mut args).await.is_err());
         assert!(hook.pre_execute("bash", &mut args).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn workspace_write_denies_bash_without_an_approver_and_names_the_escape_hatch() {
+        let hook = PermissionHook::new(PermissionMode::WorkspaceWrite, Arc::new(AlwaysDenyHandler));
+        let mut args = serde_json::json!({});
+        assert!(hook.pre_execute("write_file", &mut args).await.is_ok());
+        let err = hook
+            .pre_execute("bash", &mut args)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--permission-mode full-access"),
+            "unexpected message: {err}"
+        );
     }
 
     #[tokio::test]

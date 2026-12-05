@@ -22,6 +22,8 @@ export AIH_API_KEY=your_api_key
 cargo run -p aih-cli -- headless "Summarize this repository"
 ```
 
+> `headless`, `sdk`, and `acp` are non-interactive: under the default `--permission-mode workspace-write`, `bash` is denied. Pass `--permission-mode full-access` to allow it. `aih web` asks for approval in the UI instead.
+
 ### Run locally with Ollama or LM Studio (no API key required)
 ```sh
 # Ollama (http://localhost:11434)

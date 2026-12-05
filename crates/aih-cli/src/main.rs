@@ -1,7 +1,7 @@
 use aih_config::{AihConfig, ModelConfig, ProviderKind};
 use aih_core::{AgentEvent, AgentLoop};
 use aih_guard::RepeatCallGuard;
-use aih_interaction::{AlwaysAllowHandler, ApprovalHandler, PermissionHook, PermissionMode};
+use aih_interaction::{AlwaysDenyHandler, ApprovalHandler, PermissionHook, PermissionMode};
 use aih_llm::{LlmProvider, build_provider, discover_models};
 use aih_server::{AppState, PendingApprovals, ServerApprovalHandler, serve};
 use aih_session::SessionStore;
@@ -30,7 +30,14 @@ struct Cli {
     #[arg(long, global = true)]
     model: Option<String>,
 
-    #[arg(long, global = true, default_value = "workspace-write")]
+    /// Tool permission mode. Non-interactive commands (headless, sdk, acp) deny any tool call
+    /// that needs approval, such as `bash` under `workspace-write`; use `full-access` to allow it.
+    #[arg(
+        long,
+        global = true,
+        default_value = "workspace-write",
+        value_parser = ["read-only", "readonly", "workspace-write", "full-access", "full"]
+    )]
     permission_mode: String,
 
     #[arg(long, global = true)]
@@ -139,7 +146,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Commands::Headless { prompt }) => {
             let llm = build_llm(&cfg)?;
             let mode = parse_permission_mode(&cli.permission_mode);
-            let tools = build_tools(mode, Arc::new(AlwaysAllowHandler));
+            let tools = build_tools(mode, Arc::new(AlwaysDenyHandler));
             let agent = AgentLoop::new(
                 store.clone(),
                 llm,
@@ -178,7 +185,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Commands::Web { host, port }) => {
             let llm = match build_llm(&cfg) {
                 Ok(p) => p,
-                Err(_) => Arc::new(aih_llm::MockLlmProvider::new(vec![])),
+                Err(e) => {
+                    // Keep the server up so sessions and history stay browsable, but make every
+                    // chat fail with the real reason instead of returning a fabricated reply.
+                    eprintln!(
+                        "warning: LLM provider unavailable ({e}); chat requests will fail until this is fixed"
+                    );
+                    Arc::new(aih_llm::UnavailableLlmProvider::new(e))
+                }
             };
             let mode = parse_permission_mode(&cli.permission_mode);
             let approvals: PendingApprovals = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -207,7 +221,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let llm = build_llm(&cfg)?;
             let mode = parse_permission_mode(&cli.permission_mode);
             let agent = Arc::new(
-                AgentLoop::new(store, llm, build_tools(mode, Arc::new(AlwaysAllowHandler)), &cfg.model.model, cfg.model.max_steps_per_turn)
+                AgentLoop::new(store, llm, build_tools(mode, Arc::new(AlwaysDenyHandler)), &cfg.model.model, cfg.model.max_steps_per_turn)
                     .with_spill_dir(cfg.home_dir.join("spill")),
             );
             let dispatcher = aih_sdk::SdkDispatcher::new(agent, &cfg.workspace_dir);

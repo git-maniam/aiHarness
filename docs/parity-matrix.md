@@ -14,7 +14,7 @@ Status values: `not started` | `in progress` | `verified` | `deferred`
 | Context & system prompt | `packages/context`, `core/system-prompt` | `aih-context` | `AIH.md`/`AGENTS.md`, time, `@file` refs | `verified` |
 | Compaction & spill | `packages/compaction`, `packages/spill` | `aih-compaction` | Token pruning, disk spill, summarization | `verified` |
 | Loop & execution guards | `packages/guard` | `aih-guard` | `RepeatCallGuard` hook | `verified` |
-| Approval & interaction | `packages/interaction` | `aih-interaction` | Permission handler primitives tested; CLI uses full access and interactive server/UI approvals are pending | `in progress` |
+| Approval & interaction | `packages/interaction` | `aih-interaction` | Permission handler primitives tested. `aih web` has server/UI approvals; `headless`/`sdk`/`acp` deny anything needing approval unless `--permission-mode full-access`. Client-side approval over ACP/SDK is pending | `in progress` |
 | Agent loop & hooks | `packages/core/agent-loop` | `aih-core` (`AgentLoop`, `CancellationToken`, `AgentEvent`) | Waterfall hooks & forking in Phase 1 | `in progress` |
 | Built-in coding tools | `packages/fs`, `packages/shell`, `ripgrep` | `aih-tools` (`read_file`, `write_file`, `edit_file`, `list_dir`, `find_files`, `grep_search`, `bash`) | Unified diff (`similar`), `.gitignore`-aware walk | `verified` |
 | OS process sandbox | `packages/sandbox`, `native/system` | `aih-sandbox` (`sandbox-exec` Seatbelt, Linux `landlock` policy) | macOS `sandbox-exec` verified with unit tests | `verified` |

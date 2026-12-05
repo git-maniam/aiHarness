@@ -198,7 +198,7 @@ flowchart TD
 
 **Pending:**
 1. Add streaming cancellation, reconnection, and replay. The SSE stream remains global, with client-side filtering by session and turn; lag or disconnect is reported and persisted history is reloaded once the request finishes, but missed live events are not replayed.
-2. Add interactive approval handling on the server and UI. The current CLI tool registry uses `PermissionMode::FullAccess` and `AlwaysAllowHandler`; there is no interactive approval modal or approval API.
+2. Interactive approvals: `aih web` has a server approval API and UI modal. `headless`, `sdk`, and `acp` deny anything that needs approval (`AlwaysDenyHandler`) unless run with `--permission-mode full-access`; approval requests to SDK/ACP clients are still pending.
 3. Complete the UI: streaming Markdown and reasoning, diff cards, file explorer and preview, terminal, settings, and MCP management. Add server APIs and WebSocket endpoints for the required functionality.
 4. Add `aih desktop` with a native WebView and managed server connection, system tray, and native file/folder picker. Add the actual `aih acp` protocol server and `aih import-dsh` migration command.
 5. Add opt-in `aih-telemetry` OpenTelemetry traces and metrics, feature-gated concrete browser/computer-use drivers (`chromiumoxide`, `xcap`, `enigo`, and platform-specific input), and Linux `landlock` enforcement.

@@ -428,6 +428,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unavailable_provider_fails_chat_with_reason_and_releases_the_turn() {
+        let dir =
+            std::env::temp_dir().join(format!("aih-unavailable-test-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(SessionStore::open(&dir).unwrap());
+        let session = store.create(dir.to_string_lossy(), None).unwrap();
+        let config = AihConfig {
+            workspace_dir: dir.clone(),
+            ..AihConfig::default()
+        };
+        let llm = Arc::new(aih_llm::UnavailableLlmProvider::new(
+            "missing API key in environment variable AIH_API_KEY",
+        ));
+        let agent = Arc::new(AgentLoop::new(
+            store.clone(),
+            llm,
+            Arc::new(ToolRegistry::with_builtins()),
+            "mock",
+            4,
+        ));
+        let state = AppState::new(config, store, agent);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/api/sessions/{}/chat",
+            listener.local_addr().unwrap(),
+            session.0
+        );
+        let server =
+            tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+        let client = reqwest::Client::new();
+        for _ in 0..2 {
+            let response = client
+                .post(&url)
+                .json(&serde_json::json!({"prompt":"hi"}))
+                .send()
+                .await
+                .unwrap();
+            // The second iteration proves the failed turn released the session (no 409).
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = response.text().await.unwrap();
+            assert!(
+                body.contains("missing API key"),
+                "reason missing from: {body}"
+            );
+            assert!(!body.contains("Done."), "fabricated reply in: {body}");
+        }
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn reports_broadcast_lag_to_stream_clients() {
         let (sender, receiver) = tokio::sync::broadcast::channel(1);
         for index in 0..3 {

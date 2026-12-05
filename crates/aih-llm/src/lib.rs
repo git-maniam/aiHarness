@@ -19,6 +19,8 @@ pub enum LlmError {
     Stream(String),
     #[error("missing API key in environment variable {0}")]
     MissingApiKey(String),
+    #[error("LLM provider unavailable: {0}")]
+    Unavailable(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -877,6 +879,28 @@ impl LlmProvider for MockLlmProvider {
             guard.remove(0)
         };
         Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
+    }
+}
+
+/// Placeholder provider for when the configured provider could not be built (for example a
+/// missing API key). Every request fails with the stored reason, so callers see an explicit
+/// error instead of a fabricated reply.
+pub struct UnavailableLlmProvider {
+    reason: String,
+}
+
+impl UnavailableLlmProvider {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for UnavailableLlmProvider {
+    async fn stream(&self, _request: LlmRequest) -> Result<LlmStream, LlmError> {
+        Err(LlmError::Unavailable(self.reason.clone()))
     }
 }
 
