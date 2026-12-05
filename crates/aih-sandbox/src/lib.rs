@@ -105,13 +105,70 @@ pub fn build_sandboxed_shell_command(
         Ok(cmd)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(shell_command);
+        cmd.current_dir(&policy.workspace_root);
+        let ws = std::fs::canonicalize(&policy.workspace_root)
+            .unwrap_or_else(|_| policy.workspace_root.clone());
+        let read_only = policy.read_only;
+        // SAFETY: pre_exec runs in the forked child before exec and only invokes
+        // Landlock syscalls via the `landlock` crate.
+        unsafe {
+            cmd.pre_exec(move || apply_linux_landlock(&ws, read_only));
+        }
+        Ok(cmd)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(shell_command);
         cmd.current_dir(&policy.workspace_root);
         Ok(cmd)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_landlock(workspace_root: &Path, read_only: bool) -> std::io::Result<()> {
+    use landlock::{
+        ABI, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
+    };
+
+    let abi = ABI::V3;
+    let access_all = AccessFs::from_all(abi);
+    let access_read = AccessFs::from_read(abi);
+
+    let mut ruleset = Ruleset::default()
+        .handle_access(access_all)
+        .map_err(std::io::Error::other)?
+        .create()
+        .map_err(std::io::Error::other)?;
+
+    for ro_dir in ["/usr", "/bin", "/lib", "/lib64", "/etc"] {
+        if let Ok(fd) = PathFd::new(ro_dir) {
+            let _ = ruleset.add_rule(PathBeneath::new(fd, access_read));
+        }
+    }
+
+    if let Ok(fd) = PathFd::new(workspace_root) {
+        let ws_access = if read_only { access_read } else { access_all };
+        ruleset = ruleset
+            .add_rule(PathBeneath::new(fd, ws_access))
+            .map_err(std::io::Error::other)?;
+    }
+
+    if !read_only
+        && let Ok(fd) = PathFd::new("/tmp")
+    {
+        let _ = ruleset.add_rule(PathBeneath::new(fd, access_all));
+    }
+
+    ruleset
+        .restrict_self()
+        .map_err(std::io::Error::other)?;
+    Ok(())
 }
 
 /// Applies working-directory scoping to an existing `Command`.

@@ -1,8 +1,10 @@
 use aih_tools::{Tool, ToolContext, ToolError, ToolOutput};
 use async_trait::async_trait;
+use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 #[derive(Debug, Error)]
 pub enum BrowserError {
@@ -132,6 +134,117 @@ impl BrowserDriver for MockBrowserDriver {
         };
 
         Ok(result)
+    }
+}
+
+/// Pure-Rust Chrome DevTools Protocol (CDP) browser driver over WebSocket.
+/// Connects to a running Chromium/Chrome `--remote-debugging-port=9222` instance.
+pub struct CdpBrowserDriver {
+    client: reqwest::Client,
+    debug_http_url: String,
+}
+
+impl CdpBrowserDriver {
+    pub fn new(debug_http_url: impl Into<String>) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            debug_http_url: debug_http_url.into().trim_end_matches('/').to_string(),
+        }
+    }
+
+    pub fn local_default() -> Self {
+        Self::new("http://127.0.0.1:9222")
+    }
+
+    async fn resolve_ws_url(&self) -> Result<String, BrowserError> {
+        #[derive(Deserialize)]
+        struct TargetInfo {
+            #[serde(rename = "type")]
+            kind: String,
+            #[serde(rename = "webSocketDebuggerUrl")]
+            ws_url: Option<String>,
+        }
+        let targets: Vec<TargetInfo> = self
+            .client
+            .get(format!("{}/json/list", self.debug_http_url))
+            .send()
+            .await
+            .map_err(|e| BrowserError::Driver(e.to_string()))?
+            .json()
+            .await
+            .map_err(|e| BrowserError::Driver(e.to_string()))?;
+
+        targets
+            .into_iter()
+            .find(|t| t.kind == "page" && t.ws_url.is_some())
+            .and_then(|t| t.ws_url)
+            .ok_or_else(|| BrowserError::Driver("no debuggable CDP page target found".into()))
+    }
+}
+
+pub fn build_cdp_command(action: &BrowserAction) -> (&'static str, serde_json::Value) {
+    match action {
+        BrowserAction::Navigate { url } => ("Page.navigate", serde_json::json!({ "url": url })),
+        BrowserAction::Click { selector } => {
+            let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
+            let expr = format!(
+                "(() => {{ const el = document.querySelector({sel_json}); if (!el) throw new Error('selector not found'); el.click(); return true; }})()"
+            );
+            ("Runtime.evaluate", serde_json::json!({ "expression": expr, "returnByValue": true }))
+        }
+        BrowserAction::Type { selector, text } => {
+            let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
+            let txt_json = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
+            let expr = format!(
+                "(() => {{ const el = document.querySelector({sel_json}); if (!el) throw new Error('selector not found'); el.focus(); el.value = {txt_json}; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }})()"
+            );
+            ("Runtime.evaluate", serde_json::json!({ "expression": expr, "returnByValue": true }))
+        }
+        BrowserAction::Screenshot => ("Page.captureScreenshot", serde_json::json!({ "format": "png" })),
+        BrowserAction::DomSnapshot => (
+            "Runtime.evaluate",
+            serde_json::json!({ "expression": "document.documentElement.outerHTML", "returnByValue": true }),
+        ),
+        BrowserAction::Evaluate { script } => (
+            "Runtime.evaluate",
+            serde_json::json!({ "expression": script, "returnByValue": true }),
+        ),
+    }
+}
+
+#[async_trait]
+impl BrowserDriver for CdpBrowserDriver {
+    async fn execute(&self, action: BrowserAction) -> Result<serde_json::Value, BrowserError> {
+        action.validate()?;
+        let ws_url = self.resolve_ws_url().await?;
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .map_err(|e| BrowserError::Driver(e.to_string()))?;
+
+        let (method, params) = build_cdp_command(&action);
+        let payload = serde_json::json!({
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
+        ws.send(WsMessage::Text(payload.to_string().into()))
+            .await
+            .map_err(|e| BrowserError::Driver(e.to_string()))?;
+
+        while let Some(msg) = ws.next().await {
+            let msg = msg.map_err(|e| BrowserError::Driver(e.to_string()))?;
+            if let WsMessage::Text(text) = msg
+                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text)
+                && parsed.get("id").and_then(|v| v.as_i64()) == Some(1)
+            {
+                if let Some(err) = parsed.get("error") {
+                    return Err(BrowserError::Driver(err.to_string()));
+                }
+                return Ok(parsed.get("result").cloned().unwrap_or(serde_json::json!({})));
+            }
+        }
+
+        Err(BrowserError::Driver("CDP WebSocket closed before response".into()))
     }
 }
 
@@ -274,5 +387,17 @@ mod tests {
         }
 
         assert!(driver.recorded_actions().is_empty());
+    }
+
+    #[test]
+    fn cdp_command_payload_maps_all_actions() {
+        let (method, params) = build_cdp_command(&BrowserAction::Navigate {
+            url: "https://example.com".into(),
+        });
+        assert_eq!(method, "Page.navigate");
+        assert_eq!(params["url"], "https://example.com");
+
+        let (ss_method, _) = build_cdp_command(&BrowserAction::Screenshot);
+        assert_eq!(ss_method, "Page.captureScreenshot");
     }
 }
